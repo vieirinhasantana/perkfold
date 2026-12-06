@@ -1,0 +1,197 @@
+"""Application service facade composing Perkfold use cases."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+
+from core_auth import Ed25519KeyPair, PublicKeyInput
+
+from perkfold.application.use_cases.approvals import ApprovalUseCases
+from perkfold.application.use_cases.budget import BudgetUseCases
+from perkfold.application.use_cases.mpp_sessions import MPPSessionUseCases
+from perkfold.application.use_cases.x402_payments import X402PaymentUseCase
+from perkfold.domain.entities import (
+    ApprovalRecord,
+    MPPSessionRecord,
+    PolicyCheckResult,
+    SpendPolicy,
+)
+from perkfold.domain.ports import LedgerPort, PerkfoldRepository, X402PaymentGateway
+
+
+class PerkfoldService:
+    """Deterministic spend control and payment orchestration outside the LLM."""
+
+    def __init__(
+        self,
+        *,
+        ledger: LedgerPort,
+        store: PerkfoldRepository,
+        default_policy: SpendPolicy | None = None,
+        signing_key: Ed25519KeyPair | None = None,
+        trust_public_key: PublicKeyInput | None = None,
+        x402_gateway: X402PaymentGateway | None = None,
+        default_org_id: str = "local",
+    ) -> None:
+        self.ledger = ledger
+        self.store = store
+        self.default_policy = default_policy or SpendPolicy()
+        self.signing_key = signing_key or Ed25519KeyPair.generate()
+        self.trust_public_key = trust_public_key
+        self._budget = BudgetUseCases(
+            ledger=ledger,
+            store=store,
+            default_policy=self.default_policy,
+            trust_public_key=trust_public_key,
+            default_org_id=default_org_id,
+        )
+        self._approvals = ApprovalUseCases(
+            ledger=ledger,
+            store=store,
+            budget=self._budget,
+            signing_key=self.signing_key,
+        )
+        self._mpp = MPPSessionUseCases(ledger=ledger, store=store, budget=self._budget)
+        self._x402 = X402PaymentUseCase(
+            ledger=ledger, budget=self._budget, gateway=x402_gateway
+        )
+
+    def upsert_policy(self, policy: SpendPolicy) -> SpendPolicy:
+        return self._budget.upsert_policy(policy)
+
+    def get_policy(self, agent_id: str) -> SpendPolicy:
+        return self._budget.get_policy(agent_id)
+
+    def set_kill_switch(self, agent_id: str, enabled: bool) -> SpendPolicy:
+        return self._budget.set_kill_switch(agent_id, enabled)
+
+    def get_budget(self, agent_id: str) -> dict[str, Any]:
+        return self._budget.get_budget(agent_id)
+
+    def check_policy(
+        self,
+        agent_id: str,
+        *,
+        merchant: str,
+        domain: str,
+        amount: Decimal | int | str,
+        currency: str,
+        category: str = "",
+        trust_attestation: str | None = None,
+    ) -> PolicyCheckResult:
+        return self._budget.check_policy(
+            agent_id,
+            merchant=merchant,
+            domain=domain,
+            amount=amount,
+            currency=currency,
+            category=category,
+            trust_attestation=trust_attestation,
+        )
+
+    def request_approval(
+        self,
+        agent_id: str,
+        *,
+        merchant: str,
+        domain: str,
+        amount: Decimal | int | str,
+        currency: str,
+        idempotency_key: str,
+        category: str = "",
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        webhook_url: str | None = None,
+    ) -> ApprovalRecord:
+        return self._approvals.request_approval(
+            agent_id,
+            merchant=merchant,
+            domain=domain,
+            amount=amount,
+            currency=currency,
+            idempotency_key=idempotency_key,
+            category=category,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            webhook_url=webhook_url,
+        )
+
+    def resolve_approval(
+        self, approval_id: str, *, approved: bool, reason: str | None = None
+    ) -> ApprovalRecord:
+        return self._approvals.resolve_approval(approval_id, approved=approved, reason=reason)
+
+    def issue_credential(
+        self,
+        agent_id: str,
+        *,
+        idempotency_key: str,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        return self._approvals.issue_credential(
+            agent_id,
+            idempotency_key=idempotency_key,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+
+    async def pay_x402(
+        self,
+        agent_id: str,
+        *,
+        url: str,
+        idempotency_key: str,
+        method: str = "GET",
+        body: dict[str, Any] | None = None,
+        domain: str | None = None,
+        category: str = "",
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        return await self._x402.pay_x402(
+            agent_id,
+            url=url,
+            idempotency_key=idempotency_key,
+            method=method,
+            body=body,
+            domain=domain,
+            category=category,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            transport=transport,
+        )
+
+    def open_mpp_session(
+        self,
+        agent_id: str,
+        *,
+        merchant: str,
+        domain: str,
+        max_amount: Decimal | int | str,
+        currency: str,
+        idempotency_key: str,
+        task_id: str | None = None,
+    ) -> MPPSessionRecord:
+        return self._mpp.open_mpp_session(
+            agent_id,
+            merchant=merchant,
+            domain=domain,
+            max_amount=max_amount,
+            currency=currency,
+            idempotency_key=idempotency_key,
+            task_id=task_id,
+        )
+
+    def charge_mpp_session(
+        self, session_id: str, *, amount: Decimal | int | str
+    ) -> MPPSessionRecord:
+        return self._mpp.charge_mpp_session(session_id, amount=amount)
+
+    def close_mpp_session(self, session_id: str) -> dict[str, Any]:
+        return self._mpp.close_mpp_session(session_id)
+
+    def export_transactions_csv(self, agent_id: str | None = None) -> str:
+        return self.ledger.export_transactions_csv(agent_id=agent_id)

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-suite-perkfold"
+version = "0.1.0"
+description = "Open-source Perkfold MCP/A2A spend control, AP2 mandates, x402, and MPP server"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "agent-suite-oss>=0.1.0",
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+postgres = [
+  "psycopg2-binary>=2.9",
+]
+
+[project.scripts]
+perkfold = "perkfold.interfaces.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "N", "UP", "B", "SIM", "C90"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/perkfold"]

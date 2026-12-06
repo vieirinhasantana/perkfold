@@ -1,0 +1,42 @@
+services:
+  perkfold:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agent-suite-perkfold:latest
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PERKFOLD_HOST: 0.0.0.0
+      PERKFOLD_PORT: 8001
+      PERKFOLD_DB_PATH: /data/perkfold.db
+      DATABASE_URL: ${DATABASE_URL:-}
+      PERKFOLD_DATABASE_URL: ${PERKFOLD_DATABASE_URL:-}
+    ports:
+      - "${PERKFOLD_PORT:-8001}:8001"
+    volumes:
+      - perkfold_data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-perkfold}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-perkfold}
+      POSTGRES_DB: ${POSTGRES_DB:-perkfold}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - perkfold_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perkfold} -d ${POSTGRES_DB:-perkfold}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  perkfold_data:
+  perkfold_pgdata:

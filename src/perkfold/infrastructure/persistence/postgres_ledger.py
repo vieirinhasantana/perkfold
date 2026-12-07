@@ -25,6 +25,7 @@ from core_ledger import (
     ReservationStatus,
     Transaction,
 )
+from core_ledger.infrastructure.migrations import Migration, apply_postgres_migrations
 
 from perkfold.infrastructure.persistence.postgres_connection import (
     PostgresConnectionPool,
@@ -146,6 +147,15 @@ def _receipt_from_tx(tx: Transaction) -> Receipt:
     )
 
 
+_PG_LEDGER_MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="initial_perkfold_ledger_schema",
+        statements=_PG_LEDGER_SCHEMA,
+    ),
+)
+
+
 class PostgresPerkfoldLedger:
     """Thread-safe PostgreSQL sub-ledger implementing LedgerPort."""
 
@@ -155,6 +165,8 @@ class PostgresPerkfoldLedger:
         *,
         conn: Any | None = None,
         pool: PostgresConnectionPool | None = None,
+        pool_min_size: int = 1,
+        pool_max_size: int = 10,
     ) -> None:
         if conn is None and pool is None and not dsn:
             raise ValueError("Provide a PostgreSQL DSN, pool, or an explicit DB-API connection")
@@ -163,12 +175,17 @@ class PostgresPerkfoldLedger:
         self._local = threading.local()
         self._direct_conn = conn
         self._pool = (
-            pool if pool is not None else (PostgresConnectionPool(dsn) if conn is None else None)
+            pool
+            if pool is not None
+            else (
+                PostgresConnectionPool(dsn, min_size=pool_min_size, max_size=pool_max_size)
+                if conn is None
+                else None
+            )
         )
         self._owns_pool = conn is None and pool is None
         with self._borrow_conn() as active:
-            for stmt in _PG_LEDGER_SCHEMA:
-                pg_execute(active, stmt)
+            apply_postgres_migrations(active, _PG_LEDGER_MIGRATIONS, scope="perkfold_ledger")
 
     @property
     def _conn(self) -> Any:
@@ -258,6 +275,7 @@ class PostgresPerkfoldLedger:
             """,
             (agent_id, currency, day_utc, ReservationStatus.PENDING.value),
         )
+        assert settled_row is not None and pending_row is not None
         return int(settled_row["total"]), int(pending_row["total"])
 
     def _find_idempotent_reservation(

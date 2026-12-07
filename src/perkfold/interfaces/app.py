@@ -32,6 +32,7 @@ from core_mcp import (
 from core_x402 import PaymentSettler
 from fastapi import FastAPI
 
+from perkfold._version import __version__
 from perkfold.domain.entities import SpendPolicy
 from perkfold.domain.ports import ApprovalNotifier
 from perkfold.infrastructure.config import (
@@ -50,7 +51,9 @@ def _read_optional_pem(path_str: str | None) -> str | None:
     if not path_str:
         return None
     file_path = Path(path_str)
-    return file_path.read_text(encoding="utf-8") if file_path.is_file() else None
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Configured key file not found: {path_str}")
+    return file_path.read_text(encoding="utf-8")
 
 
 def _build_env_verifiers(
@@ -125,6 +128,8 @@ def create_app(
     a2a_webhook_dispatcher: WebhookDispatcher | None = None,
     approval_notifier: ApprovalNotifier | None = None,
     approval_webhook_url: str | None = None,
+    db_pool_min_size: int = 1,
+    db_pool_max_size: int = 10,
 ) -> FastAPI:
     """Create a standalone Perkfold OSS dual-protocol (MCP + A2A) FastAPI app."""
     container = build_container(
@@ -143,6 +148,8 @@ def create_app(
         revocation_store=revocation_store,
         webhook_hmac_secret=webhook_hmac_secret,
         approval_notifier=approval_notifier,
+        db_pool_min_size=db_pool_min_size,
+        db_pool_max_size=db_pool_max_size,
     )
 
     def _active_agent_id() -> str:
@@ -175,7 +182,7 @@ def create_app(
         name="Perkfold OSS",
         description="Spend control, AP2 mandates, x402, and MPP settlement for AI agents.",
         url=f"{base_url.rstrip('/')}/a2a",
-        version="0.1.0",
+        version=__version__,
         auth_schemes=["bearer", "x402", "ap2-mandate"],
         store=container.a2a_store,
         webhook_dispatcher=webhook_dispatcher,
@@ -195,7 +202,7 @@ def create_app(
     key_ring = KeyRing(active=signing_key) if signing_key is not None else None
     app = create_dual_protocol_app(
         title="Perkfold OSS",
-        version="0.1.0",
+        version=__version__,
         mcp_server=mcp,
         a2a_router=a2a.create_router(),
         extra_routers=[oss_router],
@@ -234,6 +241,7 @@ def create_app(
 def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
     """Bootstrap a Perkfold OSS FastAPI app from environment variables and optional .env."""
     settings = PerkfoldSettings.from_env(env_file)
+    settings.validate_runtime_security()
     dsn = settings.resolved_database_dsn()
     if not is_postgres_dsn(dsn):
         ensure_parent_dir(normalize_sqlite_path(dsn))
@@ -276,6 +284,8 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         oauth_metadata=oauth_metadata,
         webhook_hmac_secret=settings.webhook_hmac_secret,
         approval_webhook_url=settings.approval_webhook_url,
+        db_pool_min_size=settings.db_pool_min_size,
+        db_pool_max_size=settings.db_pool_max_size,
     )
     app.state.settings = settings
     return app

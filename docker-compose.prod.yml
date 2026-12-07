@@ -11,10 +11,14 @@ services:
       - path: .env
         required: false
     environment:
+      PERKFOLD_ENV: production
       PERKFOLD_HOST: 0.0.0.0
       PERKFOLD_PORT: 8001
       PERKFOLD_WORKERS: ${PERKFOLD_WORKERS:-2}
       DATABASE_URL: postgresql://${POSTGRES_USER:-perkfold}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-perkfold}
+      PERKFOLD_DB_POOL_MIN_SIZE: ${PERKFOLD_DB_POOL_MIN_SIZE:-2}
+      PERKFOLD_DB_POOL_MAX_SIZE: ${PERKFOLD_DB_POOL_MAX_SIZE:-10}
+      PERKFOLD_SIGNING_KEY_PATH: ${PERKFOLD_SIGNING_KEY_PATH:-/secrets/signing.pem}
       PERKFOLD_REQUIRE_AUTH: "true"
       PERKFOLD_AUTH_API_KEYS: ${PERKFOLD_AUTH_API_KEYS:?Set PERKFOLD_AUTH_API_KEYS}
       PERKFOLD_RATE_LIMIT_RPM: ${PERKFOLD_RATE_LIMIT_RPM:-120}
@@ -26,6 +30,7 @@ services:
       - "${PERKFOLD_PORT:-8001}:8001"
     volumes:
       - perkfold_data:/data
+      - ./secrets:/secrets:ro
     read_only: true
     tmpfs:
       - /tmp

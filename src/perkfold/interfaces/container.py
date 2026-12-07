@@ -42,14 +42,10 @@ class PerkfoldContainer:
 
     def close(self) -> None:
         """Close persistence stores synchronously."""
-        self.ledger.close()
-        self.store.close()
-        close_a2a = getattr(self.a2a_store, "close", None)
-        if callable(close_a2a):
-            close_a2a()
-        close_rev = getattr(self.revocation_store, "close", None)
-        if callable(close_rev):
-            close_rev()
+        for resource in (self.ledger, self.store, self.a2a_store, self.revocation_store):
+            close_fn = getattr(resource, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     async def aclose(self) -> None:
         """Close async x402 facilitator clients, notifier, and persistence stores cleanly."""
@@ -83,12 +79,18 @@ def build_container(
     revocation_store: RevocationStore | None = None,
     webhook_hmac_secret: str | None = None,
     approval_notifier: ApprovalNotifier | None = None,
+    db_pool_min_size: int = 1,
+    db_pool_max_size: int = 10,
 ) -> PerkfoldContainer:
     """Instantiate SQLite or PostgreSQL adapters and wire them into PerkfoldService."""
     resolved_policy = policy or SpendPolicy()
     dsn = database_url if database_url is not None else db_path
-    ledger = create_perkfold_ledger(dsn)
-    store = create_perkfold_store(dsn)
+    ledger = create_perkfold_ledger(
+        dsn, pool_min_size=db_pool_min_size, pool_max_size=db_pool_max_size
+    )
+    store = create_perkfold_store(
+        dsn, pool_min_size=db_pool_min_size, pool_max_size=db_pool_max_size
+    )
     a2a_store = create_task_store(dsn)
     resolved_revocation = revocation_store or create_revocation_store(dsn)
     if x402_settler is not None:

@@ -129,6 +129,14 @@ class PostgresConnectionPool:
     def connection(self) -> Iterator[Any]:
         if self._mode == "psycopg_pool" and self._backend_pool is not None:
             with self._backend_pool.connection() as conn:
+                if not _is_connection_healthy(conn):
+                    fresh = self._connector(self._dsn)
+                    try:
+                        yield fresh
+                    finally:
+                        with contextlib.suppress(Exception):
+                            fresh.close()
+                    return
                 yield conn
             return
         if self._mode == "psycopg2_pool" and self._backend_pool is not None:

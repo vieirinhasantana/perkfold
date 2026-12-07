@@ -1,5 +1,6 @@
 """perkfold-oss package."""
 
+from perkfold._version import __version__
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import (
     ApprovalRecord,
@@ -25,6 +26,7 @@ from perkfold.interfaces.app import create_app, create_app_from_env
 from perkfold.interfaces.container import build_container
 
 __all__ = [
+    "__version__",
     "ApprovalRecord",
     "MPPSessionRecord",
     "OptionalTrustBadgeRule",

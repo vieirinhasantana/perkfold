@@ -93,7 +93,13 @@ export DATABASE_URL="postgresql://perkfold:perkfold@localhost:5432/perkfold"
 uv run python -m perkfold
 ```
 
-## Docker
+## Docker & Production Deployment
+
+Generate a persistent ML-DSA-65 signing keypair (required for multi-worker production so mandates and JWKS match across workers):
+
+```bash
+uv run perkfold keygen --private-out ./secrets/signing.pem
+```
 
 Slim multi-stage image (`python:3.12-slim`), non-root user, data in `/data`:
 
@@ -103,6 +109,8 @@ POSTGRES_PASSWORD=secret PERKFOLD_AUTH_API_KEYS=pk-prod-key \
   docker compose -f docker-compose.prod.yml up -d --build  # Production (PostgreSQL + auth + workers)
 ```
 
+Production guardrails (`PERKFOLD_ENV=production`) fail closed unless PostgreSQL `DATABASE_URL`, authentication (`PERKFOLD_REQUIRE_AUTH=true` + API keys or JWT public key), and `PERKFOLD_SIGNING_KEY_PATH` (when `PERKFOLD_WORKERS > 1`) are configured. Configure Kubernetes/load-balancer probes against `/health`, `/ready` (database connectivity check), and `/metrics` (Prometheus).
+
 ## Architecture
 
 Clean Architecture: `interfaces → application / infrastructure → domain`. See [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
@@ -111,6 +119,7 @@ Clean Architecture: `interfaces → application / infrastructure → domain`. Se
 
 ```bash
 uv run ruff check src tests
+uv run mypy
 uv run pytest -v
 ```
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -20,8 +21,11 @@ def build_oss_router(service: PerkfoldService) -> APIRouter:
         approval_id: str, body: ApprovalDecisionBody
     ) -> dict[str, Any]:
         try:
-            rec = service.resolve_approval(
-                approval_id, approved=body.approved, reason=body.reason
+            rec = await asyncio.to_thread(
+                service.resolve_approval,
+                approval_id,
+                approved=body.approved,
+                reason=body.reason,
             )
             return rec.model_dump(mode="json")
         except KeyError as exc:
@@ -31,14 +35,12 @@ def build_oss_router(service: PerkfoldService) -> APIRouter:
 
     @router.post("/kill-switch")
     async def set_kill_switch(body: KillSwitchBody) -> dict[str, Any]:
-        updated = service.set_kill_switch(body.agent_id, body.enabled)
+        updated = await asyncio.to_thread(service.set_kill_switch, body.agent_id, body.enabled)
         return {"agent_id": updated.agent_id, "kill_switch": updated.kill_switch}
 
     @router.get("/transactions/export.csv", response_class=PlainTextResponse)
     async def export_csv(agent_id: str | None = None) -> PlainTextResponse:
-        return PlainTextResponse(
-            content=service.export_transactions_csv(agent_id=agent_id),
-            media_type="text/csv",
-        )
+        csv_text = await asyncio.to_thread(service.export_transactions_csv, agent_id=agent_id)
+        return PlainTextResponse(content=csv_text, media_type="text/csv")
 
     return router

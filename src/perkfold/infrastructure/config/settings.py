@@ -53,6 +53,56 @@ def ensure_parent_dir(db_path: str) -> str:
     return db_path
 
 
+def _split_csv(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _parse_bool(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _first_nonempty(raw: Mapping[str, str], *keys: str) -> str | None:
+    for key in keys:
+        val = raw.get(key)
+        if val is not None and val.strip():
+            return val.strip()
+    return None
+
+
+def _load_hardening_env(raw: Mapping[str, str], *, prefix: str) -> dict[str, object]:
+    out: dict[str, object] = {}
+    req_raw = _first_nonempty(raw, f"{prefix}_REQUIRE_AUTH", "AGENT_SUITE_REQUIRE_AUTH")
+    if req_raw is not None:
+        out["auth_require"] = _parse_bool(req_raw)
+    keys_raw = _first_nonempty(raw, f"{prefix}_AUTH_API_KEYS", "AGENT_SUITE_AUTH_API_KEYS")
+    if keys_raw is not None:
+        out["auth_api_keys"] = _split_csv(keys_raw)
+    cors_raw = _first_nonempty(raw, f"{prefix}_CORS_ORIGINS", "AGENT_SUITE_CORS_ORIGINS")
+    if cors_raw is not None:
+        out["cors_allow_origins"] = _split_csv(cors_raw)
+    if _first_nonempty(raw, "AGENT_SUITE_LOG_JSON") is not None:
+        out["log_json"] = _parse_bool(raw.get("AGENT_SUITE_LOG_JSON"))
+
+    opt_map = (
+        (
+            "auth_jwt_public_key_path",
+            f"{prefix}_AUTH_JWT_PUBLIC_KEY_PATH",
+            "AGENT_SUITE_AUTH_JWT_PUBLIC_KEY_PATH",
+        ),
+        ("auth_jwt_issuer", f"{prefix}_AUTH_JWT_ISSUER", "AGENT_SUITE_AUTH_JWT_ISSUER"),
+        ("auth_jwt_audience", f"{prefix}_AUTH_JWT_AUDIENCE", "AGENT_SUITE_AUTH_JWT_AUDIENCE"),
+        ("rate_limit_rpm", f"{prefix}_RATE_LIMIT_RPM", "AGENT_SUITE_RATE_LIMIT_RPM"),
+        ("max_request_body_bytes", f"{prefix}_MAX_BODY_BYTES", "AGENT_SUITE_MAX_BODY_BYTES"),
+    )
+    for field_name, specific_key, shared_key in opt_map:
+        val = _first_nonempty(raw, specific_key, shared_key)
+        if val is not None:
+            out[field_name] = val
+    return out
+
+
 class PerkfoldSettings(BaseModel):
     """Typed runtime configuration loaded from environment variables and optional .env."""
 
@@ -69,6 +119,17 @@ class PerkfoldSettings(BaseModel):
     trust_public_key_path: str | None = None
     x402_network: str = "base-sepolia"
     x402_asset: str = "USDC"
+    x402_facilitator_url: str | None = None
+    x402_facilitator_api_key: str | None = None
+    auth_require: bool = False
+    auth_api_keys: list[str] = Field(default_factory=list)
+    auth_jwt_public_key_path: str | None = None
+    auth_jwt_issuer: str | None = None
+    auth_jwt_audience: str | None = None
+    cors_allow_origins: list[str] = Field(default_factory=list)
+    rate_limit_rpm: int | None = Field(default=None, ge=1)
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1024)
+    log_json: bool = False
 
     def resolved_base_url(self) -> str:
         """Return explicit base_url or construct http://<host>:<port>."""
@@ -87,7 +148,7 @@ class PerkfoldSettings(BaseModel):
     ) -> Self:
         """Load PerkfoldSettings from OS env vars with optional .env fallback."""
         raw = resolve_env(env_file, environ)
-        kwargs: dict[str, object] = {}
+        kwargs: dict[str, object] = _load_hardening_env(raw, prefix="PERKFOLD")
         mapping = {
             "AGENT_SUITE_AGENT_ID": "agent_id",
             "AGENT_SUITE_ORG_ID": "org_id",
@@ -101,6 +162,8 @@ class PerkfoldSettings(BaseModel):
             "PERKFOLD_TRUST_PUBLIC_KEY_PATH": "trust_public_key_path",
             "X402_NETWORK": "x402_network",
             "X402_ASSET": "x402_asset",
+            "X402_FACILITATOR_URL": "x402_facilitator_url",
+            "X402_FACILITATOR_API_KEY": "x402_facilitator_api_key",
         }
         for env_key, field_name in mapping.items():
             val = raw.get(env_key)

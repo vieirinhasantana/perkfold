@@ -9,6 +9,8 @@ import io
 import json
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,7 +27,7 @@ from core_ledger import (
 )
 
 from perkfold.infrastructure.persistence.postgres_connection import (
-    connect_postgres,
+    PostgresConnectionPool,
     pg_execute,
     pg_fetchall,
     pg_fetchone,
@@ -147,15 +149,46 @@ def _receipt_from_tx(tx: Transaction) -> Receipt:
 class PostgresPerkfoldLedger:
     """Thread-safe PostgreSQL sub-ledger implementing LedgerPort."""
 
-    def __init__(self, dsn: str = "", *, conn: Any | None = None) -> None:
-        if conn is None and not dsn:
-            raise ValueError("Provide a PostgreSQL DSN or an explicit DB-API connection")
+    def __init__(
+        self,
+        dsn: str = "",
+        *,
+        conn: Any | None = None,
+        pool: PostgresConnectionPool | None = None,
+    ) -> None:
+        if conn is None and pool is None and not dsn:
+            raise ValueError("Provide a PostgreSQL DSN, pool, or an explicit DB-API connection")
         self._dsn = dsn
-        self._lock = threading.RLock()
-        self._conn = conn if conn is not None else connect_postgres(dsn)
-        with self._lock:
+        self._direct_lock = threading.RLock()
+        self._local = threading.local()
+        self._direct_conn = conn
+        self._pool = (
+            pool if pool is not None else (PostgresConnectionPool(dsn) if conn is None else None)
+        )
+        self._owns_pool = conn is None and pool is None
+        with self._borrow_conn() as active:
             for stmt in _PG_LEDGER_SCHEMA:
-                pg_execute(self._conn, stmt)
+                pg_execute(active, stmt)
+
+    @property
+    def _conn(self) -> Any:
+        return getattr(self._local, "conn", self._direct_conn)
+
+    @contextmanager
+    def _borrow_conn(self) -> Iterator[Any]:
+        if self._direct_conn is not None:
+            with self._direct_lock:
+                self._local.conn = self._direct_conn
+                yield self._direct_conn
+            return
+        assert self._pool is not None
+        with self._pool.connection() as pooled:
+            prev = getattr(self._local, "conn", None)
+            self._local.conn = pooled
+            try:
+                yield pooled
+            finally:
+                self._local.conn = prev
 
     def _begin(self) -> None:
         pg_execute(self._conn, "BEGIN")
@@ -276,7 +309,7 @@ class PostgresPerkfoldLedger:
             }
         )
 
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 self._advisory_lock(agent_id, norm_currency, day_utc)
@@ -370,7 +403,7 @@ class PostgresPerkfoldLedger:
         now_iso = now_dt.isoformat()
         now_us = int(now_dt.timestamp() * 1_000_000)
 
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 row = pg_fetchone(
@@ -474,7 +507,7 @@ class PostgresPerkfoldLedger:
 
     def release(self, reservation_id: str, *, now: datetime | None = None) -> Reservation:
         now_iso = _utc_now(now).isoformat()
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 row = pg_fetchone(
@@ -515,7 +548,7 @@ class PostgresPerkfoldLedger:
         now_dt = _utc_now(now)
         target_day = day_utc or now_dt.strftime("%Y-%m-%d")
         norm_currency = currency.upper()
-        with self._lock:
+        with self._borrow_conn():
             self._begin()
             try:
                 self._expire_stale(now_dt)
@@ -536,7 +569,7 @@ class PostgresPerkfoldLedger:
         )
 
     def export_transactions_csv(self, agent_id: str | None = None) -> str:
-        with self._lock:
+        with self._borrow_conn():
             if agent_id is not None:
                 rows = pg_fetchall(
                     self._conn,
@@ -592,5 +625,8 @@ class PostgresPerkfoldLedger:
         return buf.getvalue()
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        with self._direct_lock:
+            if self._direct_conn is not None:
+                self._direct_conn.close()
+            elif self._owns_pool and self._pool is not None:
+                self._pool.close()

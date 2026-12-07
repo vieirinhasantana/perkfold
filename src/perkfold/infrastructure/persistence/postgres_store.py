@@ -1,14 +1,16 @@
-"""PostgreSQL repository adapter implementing PerkfoldRepository."""
+"""Thread-safe PostgreSQL repository adapter with lock-free connection pooling."""
 
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 from perkfold.domain.entities import ApprovalRecord, MPPSessionRecord, SpendPolicy
 from perkfold.infrastructure.persistence.postgres_connection import (
-    connect_postgres,
+    PostgresConnectionPool,
     pg_execute,
     pg_fetchone,
 )
@@ -67,7 +69,7 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         spent_micros BIGINT NOT NULL,
         currency TEXT NOT NULL,
         status TEXT NOT NULL,
-        reservation_id TEXT NOT NULL,
+        reservation_id TEXT,
         idempotency_key TEXT NOT NULL UNIQUE,
         task_id TEXT,
         created_at TEXT NOT NULL,
@@ -80,24 +82,44 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
 class PostgresPerkfoldStore:
     """Thread-safe PostgreSQL store implementing PerkfoldRepository."""
 
-    def __init__(self, dsn: str = "", *, conn: Any | None = None) -> None:
-        if conn is None and not dsn:
-            raise ValueError("Provide a PostgreSQL DSN or an explicit DB-API connection")
+    def __init__(
+        self,
+        dsn: str = "",
+        *,
+        conn: Any | None = None,
+        pool: PostgresConnectionPool | None = None,
+    ) -> None:
+        if conn is None and pool is None and not dsn:
+            raise ValueError("Provide a PostgreSQL DSN, pool, or an explicit DB-API connection")
         self._dsn = dsn
-        self._lock = threading.RLock()
-        self._conn = conn if conn is not None else connect_postgres(dsn)
-        with self._lock:
+        self._direct_lock = threading.RLock()
+        self._direct_conn = conn
+        self._pool = (
+            pool if pool is not None else (PostgresConnectionPool(dsn) if conn is None else None)
+        )
+        self._owns_pool = conn is None and pool is None
+        with self._borrow_conn() as active:
             for stmt in _PG_SCHEMA_STATEMENTS:
-                pg_execute(self._conn, stmt)
+                pg_execute(active, stmt)
+
+    @contextmanager
+    def _borrow_conn(self) -> Iterator[Any]:
+        if self._direct_conn is not None:
+            with self._direct_lock:
+                yield self._direct_conn
+            return
+        assert self._pool is not None
+        with self._pool.connection() as pooled:
+            yield pooled
 
     def upsert_agent_policy(
         self, policy: SpendPolicy, *, org_id: str = "local", name: str | None = None
     ) -> None:
         status = "killed" if policy.kill_switch else "active"
         now_iso = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._borrow_conn() as conn:
             pg_execute(
-                self._conn,
+                conn,
                 """
                 INSERT INTO agents (id, org_id, name, status, policy_json, updated_at)
                 VALUES (%s, %s, %s, %s, %s, %s)
@@ -117,9 +139,9 @@ class PostgresPerkfoldStore:
             )
 
     def get_agent_policy(self, agent_id: str) -> SpendPolicy | None:
-        with self._lock:
+        with self._borrow_conn() as conn:
             row = pg_fetchone(
-                self._conn,
+                conn,
                 "SELECT policy_json FROM agents WHERE id = %s",
                 (agent_id,),
             )
@@ -137,9 +159,9 @@ class PostgresPerkfoldStore:
         signed_jwt: str,
     ) -> None:
         now_iso = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._borrow_conn() as conn:
             pg_execute(
-                self._conn,
+                conn,
                 """
                 INSERT INTO mandates (
                     id, agent_id, type, hash, max_amount, expires_at, signed_jwt, created_at
@@ -180,27 +202,27 @@ class PostgresPerkfoldStore:
         )
 
     def get_approval_by_idempotency_key(self, idempotency_key: str) -> ApprovalRecord | None:
-        with self._lock:
+        with self._borrow_conn() as conn:
             row = pg_fetchone(
-                self._conn,
+                conn,
                 "SELECT * FROM approvals WHERE idempotency_key = %s",
                 (idempotency_key,),
             )
             return self._row_to_approval(row) if row is not None else None
 
     def get_approval(self, approval_id: str) -> ApprovalRecord | None:
-        with self._lock:
+        with self._borrow_conn() as conn:
             row = pg_fetchone(
-                self._conn,
+                conn,
                 "SELECT * FROM approvals WHERE id = %s",
                 (approval_id,),
             )
             return self._row_to_approval(row) if row is not None else None
 
     def save_approval(self, record: ApprovalRecord) -> ApprovalRecord:
-        with self._lock:
+        with self._borrow_conn() as conn:
             pg_execute(
-                self._conn,
+                conn,
                 """
                 INSERT INTO approvals (
                     id, agent_id, merchant, domain, category, amount_micros, currency,
@@ -256,27 +278,27 @@ class PostgresPerkfoldStore:
         )
 
     def get_mpp_by_idempotency_key(self, idempotency_key: str) -> MPPSessionRecord | None:
-        with self._lock:
+        with self._borrow_conn() as conn:
             row = pg_fetchone(
-                self._conn,
+                conn,
                 "SELECT * FROM mpp_sessions WHERE idempotency_key = %s",
                 (idempotency_key,),
             )
             return self._row_to_mpp(row) if row is not None else None
 
     def get_mpp_session(self, session_id: str) -> MPPSessionRecord | None:
-        with self._lock:
+        with self._borrow_conn() as conn:
             row = pg_fetchone(
-                self._conn,
+                conn,
                 "SELECT * FROM mpp_sessions WHERE id = %s",
                 (session_id,),
             )
             return self._row_to_mpp(row) if row is not None else None
 
     def save_mpp_session(self, session: MPPSessionRecord) -> MPPSessionRecord:
-        with self._lock:
+        with self._borrow_conn() as conn:
             pg_execute(
-                self._conn,
+                conn,
                 """
                 INSERT INTO mpp_sessions (
                     id, agent_id, merchant, domain, max_amount_micros, spent_micros,
@@ -306,6 +328,18 @@ class PostgresPerkfoldStore:
             )
             return session.model_copy(deep=True)
 
+    def ping(self) -> bool:
+        """Check PostgreSQL connection readiness with a lightweight SELECT 1 probe."""
+        try:
+            with self._borrow_conn() as conn:
+                pg_fetchone(conn, "SELECT 1 AS ok")
+            return True
+        except Exception:
+            return False
+
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        with self._direct_lock:
+            if self._direct_conn is not None:
+                self._direct_conn.close()
+            elif self._owns_pool and self._pool is not None:
+                self._pool.close()

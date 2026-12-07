@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from urllib.parse import urlparse
 
@@ -48,12 +49,13 @@ class X402PaymentUseCase:
         if self._gateway is None:
             raise RuntimeError("X402PaymentGateway is not configured")
 
-        policy = self._budget.get_policy(agent_id)
+        policy = await asyncio.to_thread(self._budget.get_policy, agent_id)
         target_domain = domain or parsed.hostname
         state: dict[str, str | None] = {"reservation_id": None}
 
         async def _authorize(requirement: PaymentRequirement, _req_url: str) -> None:
-            check = PolicyEngine.evaluate(
+            check = await asyncio.to_thread(
+                PolicyEngine.evaluate,
                 policy,
                 self._ledger,
                 amount_micros=requirement.amount_micros,
@@ -68,7 +70,8 @@ class X402PaymentUseCase:
                     f"x402 payment blocked ({check.decision.value}): {check.reason}"
                 )
             try:
-                res = self._ledger.reserve(
+                res = await asyncio.to_thread(
+                    self._ledger.reserve,
                     agent_id=policy.agent_id,
                     amount_micros=requirement.amount_micros,
                     currency=requirement.asset,
@@ -91,7 +94,7 @@ class X402PaymentUseCase:
             )
         except Exception:
             if state["reservation_id"] is not None:
-                self._ledger.release(state["reservation_id"])
+                await asyncio.to_thread(self._ledger.release, state["reservation_id"])
             raise
 
         receipt_hash: str | None = None
@@ -101,7 +104,8 @@ class X402PaymentUseCase:
             and reservation_id is not None
             and call_result.settled_amount_micros is not None
         ):
-            _, _, receipt = self._ledger.settle(
+            _, _, receipt = await asyncio.to_thread(
+                self._ledger.settle,
                 reservation_id,
                 protocol="x402",
                 merchant=target_domain,

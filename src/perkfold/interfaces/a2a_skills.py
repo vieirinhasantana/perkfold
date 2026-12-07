@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from core_a2a import A2AServer, InputRequired, TaskEnvelope, TaskRecord
@@ -19,7 +20,7 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
         description="Query daily committed spend and available budget for caller_agent_id.",
     )
     async def budget_status(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
-        return service.get_budget(envelope.caller_agent_id)
+        return await asyncio.to_thread(service.get_budget, envelope.caller_agent_id)
 
     @a2a.skill(
         id="check-policy",
@@ -27,7 +28,8 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
         description="Evaluate spend rules deterministically without reserving budget.",
     )
     async def check_policy_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
-        res = service.check_policy(
+        res = await asyncio.to_thread(
+            service.check_policy,
             envelope.caller_agent_id,
             merchant=str(envelope.input["merchant"]),
             domain=str(envelope.input["domain"]),
@@ -48,13 +50,15 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
         envelope: TaskEnvelope, task: TaskRecord
     ) -> dict[str, Any] | InputRequired:
         if "approved" in envelope.input and "approval_id" in envelope.input:
-            resolved = service.resolve_approval(
+            resolved = await asyncio.to_thread(
+                service.resolve_approval,
                 str(envelope.input["approval_id"]),
                 approved=bool(envelope.input["approved"]),
             )
             return resolved.model_dump(mode="json")
 
-        rec = service.request_approval(
+        rec = await asyncio.to_thread(
+            service.request_approval,
             envelope.caller_agent_id,
             merchant=str(envelope.input["merchant"]),
             domain=str(envelope.input["domain"]),
@@ -82,7 +86,8 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
     async def issue_credential_skill(
         envelope: TaskEnvelope, task: TaskRecord
     ) -> dict[str, Any]:
-        return service.issue_credential(
+        return await asyncio.to_thread(
+            service.issue_credential,
             envelope.caller_agent_id,
             idempotency_key=str(envelope.idempotency_key),
             approval_id=envelope.input.get("approval_id"),

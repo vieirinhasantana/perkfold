@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Sequence
 
 import uvicorn
+from core_observability import configure_structured_logging
 
 from perkfold.interfaces.app import create_app_from_env
 
@@ -37,10 +38,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     app = create_app_from_env(args.env_file)
     settings = app.state.settings
+    if getattr(settings, "log_json", False):
+        configure_structured_logging(json_output=True)
     if args.transport == "stdio":
         app.state.mcp.run_stdio()
         return
 
     host = args.host or settings.host
     port = args.port or settings.port
-    uvicorn.run(app, host=host, port=port)
+    uvicorn.run(app, host=host, port=port, timeout_graceful_shutdown=30)

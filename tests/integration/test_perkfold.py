@@ -307,3 +307,70 @@ async def test_perkfold_x402_mpp_kill_switch_and_mcp_a2a() -> None:
         ).json()
         assert cred_resp["state"] == "completed"
         assert cred_resp["output"]["acp_payload"]["protocol"] == "acp"
+
+
+
+async def test_concurrent_async_a2a_mcp_and_http_respect_daily_cap() -> None:
+    import asyncio
+
+    policy = load_policy_yaml(SAMPLE_POLICY_YAML)
+    app = create_app(policy=policy)
+    service: PerkfoldService = app.state.service
+
+    mcp_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "X-Agent-Id": "research-agent-01",
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        # 5 concurrent A2A approvals of 80.00 BRL against 300.00 BRL daily cap + parallel CSV/MCP
+        tasks = [
+            client.post(
+                "/a2a/tasks",
+                json={
+                    "caller_agent_id": "research-agent-01",
+                    "skill_id": "request-approval",
+                    "idempotency_key": f"async-cap-{i}",
+                    "input": {
+                        "merchant": "stripe",
+                        "domain": "stripe.com",
+                        "amount": "80.00",
+                        "currency": "BRL",
+                    },
+                },
+            )
+            for i in range(5)
+        ]
+        tasks.append(
+            client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "perkfold_get_budget", "arguments": {}},
+                },
+            )
+        )
+        tasks.append(client.get("/oss/transactions/export.csv?agent_id=research-agent-01"))
+
+        responses = await asyncio.gather(*tasks)
+        assert service.get_budget("research-agent-01")["pending_micros"] == to_micros("240.00")
+
+    a2a_bodies = [r.json() for r in responses[:5]]
+    a2a_states = [b["state"] for b in a2a_bodies]
+    assert a2a_states.count("input-required") == 3
+    assert a2a_states.count("completed") == 2
+    denied_statuses = [
+        b["output"]["status"] for b in a2a_bodies if b["state"] == "completed"
+    ]
+    assert denied_statuses == ["denied", "denied"]
+    assert responses[5].status_code == 200
+    assert responses[6].status_code == 200

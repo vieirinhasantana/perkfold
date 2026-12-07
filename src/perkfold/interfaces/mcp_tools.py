@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -18,12 +19,13 @@ def register_mcp_tools(
     """Register all Perkfold spend-control, AP2, x402, and MPP MCP tools."""
 
     @mcp.tool()
-    def perkfold_get_budget() -> dict[str, Any]:
+    async def perkfold_get_budget() -> dict[str, Any]:
         """Query available budget, daily spend, and pending holds for the active agent."""
-        return service.get_budget(resolve_agent_id())
+        agent_id = resolve_agent_id()
+        return await asyncio.to_thread(service.get_budget, agent_id)
 
     @mcp.tool()
-    def perkfold_check_policy(
+    async def perkfold_check_policy(
         merchant: str,
         domain: str,
         amount: str,
@@ -32,18 +34,21 @@ def register_mcp_tools(
         trust_attestation: str | None = None,
     ) -> dict[str, Any]:
         """Dry-run policy evaluation outside the LLM."""
-        return service.check_policy(
-            resolve_agent_id(),
+        agent_id = resolve_agent_id()
+        decision = await asyncio.to_thread(
+            service.check_policy,
+            agent_id,
             merchant=merchant,
             domain=domain,
             amount=amount,
             currency=currency,
             category=category,
             trust_attestation=trust_attestation,
-        ).model_dump(mode="json")
+        )
+        return decision.model_dump(mode="json")
 
     @mcp.tool()
-    def perkfold_request_approval(
+    async def perkfold_request_approval(
         merchant: str,
         domain: str,
         amount: str,
@@ -54,8 +59,10 @@ def register_mcp_tools(
         trust_attestation: str | None = None,
     ) -> dict[str, Any]:
         """Reserve funds immediately against daily_hard_cap and request approval / AP2 mandate."""
-        rec = service.request_approval(
-            resolve_agent_id(),
+        agent_id = resolve_agent_id()
+        rec = await asyncio.to_thread(
+            service.request_approval,
+            agent_id,
             merchant=merchant,
             domain=domain,
             amount=amount,
@@ -73,14 +80,16 @@ def register_mcp_tools(
         }
 
     @mcp.tool()
-    def perkfold_issue_credential(
+    async def perkfold_issue_credential(
         idempotency_key: str,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
     ) -> dict[str, Any]:
         """Issue a scoped single-use payment credential from an approved request or AP2 JWT."""
-        return service.issue_credential(
-            resolve_agent_id(),
+        agent_id = resolve_agent_id()
+        return await asyncio.to_thread(
+            service.issue_credential,
+            agent_id,
             idempotency_key=idempotency_key,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
@@ -109,7 +118,7 @@ def register_mcp_tools(
         )
 
     @mcp.tool()
-    def perkfold_open_mpp_session(
+    async def perkfold_open_mpp_session(
         merchant: str,
         domain: str,
         max_amount: str,
@@ -118,17 +127,20 @@ def register_mcp_tools(
         task_id: str | None = None,
     ) -> dict[str, Any]:
         """Open a pre-authorized streaming micropayment session (MPP)."""
-        return service.open_mpp_session(
-            resolve_agent_id(),
+        agent_id = resolve_agent_id()
+        sess = await asyncio.to_thread(
+            service.open_mpp_session,
+            agent_id,
             merchant=merchant,
             domain=domain,
             max_amount=max_amount,
             currency=currency,
             idempotency_key=idempotency_key,
             task_id=task_id,
-        ).model_dump(mode="json")
+        )
+        return sess.model_dump(mode="json")
 
     @mcp.tool()
-    def perkfold_close_mpp_session(session_id: str) -> dict[str, Any]:
+    async def perkfold_close_mpp_session(session_id: str) -> dict[str, Any]:
         """Close an MPP session, settling actual spend and releasing unused budget."""
-        return service.close_mpp_session(session_id)
+        return await asyncio.to_thread(service.close_mpp_session, session_id)

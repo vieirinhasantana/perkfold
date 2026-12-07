@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from dataclasses import dataclass
 
 import httpx
+from core_a2a import TaskStore, create_task_store
 from core_auth import MLDSAKeyPair, PublicKeyInput
-from core_x402 import InMemoryFacilitator, PaymentSettler
+from core_x402 import HTTPFacilitatorClient, InMemoryFacilitator, PaymentSettler
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import SpendPolicy
@@ -24,8 +27,32 @@ class PerkfoldContainer:
 
     ledger: LedgerPort
     store: PerkfoldRepository
+    a2a_store: TaskStore
+    settler: PaymentSettler
     gateway: HttpxX402Gateway
     service: PerkfoldService
+
+    def check_readiness(self) -> bool:
+        """Check backing database connectivity for /ready health probes."""
+        ping = getattr(self.store, "ping", None)
+        return bool(ping()) if callable(ping) else True
+
+    def close(self) -> None:
+        """Close persistence stores synchronously."""
+        self.ledger.close()
+        self.store.close()
+        close_a2a = getattr(self.a2a_store, "close", None)
+        if callable(close_a2a):
+            close_a2a()
+
+    async def aclose(self) -> None:
+        """Close async x402 facilitator clients and persistence stores cleanly."""
+        aclose_settler = getattr(self.settler, "aclose", None)
+        if callable(aclose_settler):
+            res = aclose_settler()
+            if inspect.isawaitable(res):
+                await res
+        await asyncio.to_thread(self.close)
 
 
 def build_container(
@@ -36,6 +63,8 @@ def build_container(
     signing_key: MLDSAKeyPair | None = None,
     trust_public_key: PublicKeyInput | None = None,
     x402_settler: PaymentSettler | None = None,
+    x402_facilitator_url: str | None = None,
+    x402_facilitator_api_key: str | None = None,
     x402_transport: httpx.AsyncBaseTransport | None = None,
     default_org_id: str = "local",
     x402_network: str = "base-sepolia",
@@ -46,9 +75,17 @@ def build_container(
     dsn = database_url if database_url is not None else db_path
     ledger = create_perkfold_ledger(dsn)
     store = create_perkfold_store(dsn)
-    settler: PaymentSettler = x402_settler or InMemoryFacilitator(
-        payer_address=resolved_policy.agent_id
-    )
+    a2a_store = create_task_store(dsn)
+    if x402_settler is not None:
+        settler = x402_settler
+    elif x402_facilitator_url:
+        settler = HTTPFacilitatorClient(
+            x402_facilitator_url,
+            api_key=x402_facilitator_api_key,
+            transport=x402_transport,
+        )
+    else:
+        settler = InMemoryFacilitator(payer_address=resolved_policy.agent_id)
     gateway = HttpxX402Gateway(
         settler=settler,
         default_transport=x402_transport,
@@ -64,4 +101,11 @@ def build_container(
         x402_gateway=gateway,
         default_org_id=default_org_id,
     )
-    return PerkfoldContainer(ledger=ledger, store=store, gateway=gateway, service=service)
+    return PerkfoldContainer(
+        ledger=ledger,
+        store=store,
+        a2a_store=a2a_store,
+        settler=settler,
+        gateway=gateway,
+        service=service,
+    )

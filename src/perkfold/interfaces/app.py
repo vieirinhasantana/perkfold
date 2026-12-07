@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from core_a2a import A2AServer, A2ATokenVerifier, build_a2a_token_verifier
-from core_auth import MLDSAKeyPair, PublicKeyInput
+from core_a2a import (
+    A2AServer,
+    A2ATokenVerifier,
+    WebhookDispatcher,
+    build_a2a_token_verifier,
+)
+from core_auth import (
+    KeyRing,
+    MLDSAKeyPair,
+    PublicKeyInput,
+    RevocationStore,
+    create_revocation_store,
+)
 from core_mcp import (
     DualTransportMCPServer,
+    OAuthProtectedResourceMetadata,
     TokenVerifier,
     build_mcp_token_verifier,
     create_dual_protocol_app,
@@ -20,6 +33,7 @@ from core_x402 import PaymentSettler
 from fastapi import FastAPI
 
 from perkfold.domain.entities import SpendPolicy
+from perkfold.domain.ports import ApprovalNotifier
 from perkfold.infrastructure.config import (
     PerkfoldSettings,
     ensure_parent_dir,
@@ -41,6 +55,8 @@ def _read_optional_pem(path_str: str | None) -> str | None:
 
 def _build_env_verifiers(
     settings: PerkfoldSettings,
+    *,
+    revocation_store: RevocationStore,
 ) -> tuple[TokenVerifier | None, A2ATokenVerifier | None, bool]:
     api_keys = list(settings.auth_api_keys)
     if (
@@ -57,6 +73,7 @@ def _build_env_verifiers(
         jwt_public_key=jwt_pub,
         jwt_issuer=settings.auth_jwt_issuer,
         jwt_audience=settings.auth_jwt_audience,
+        revocation_store=revocation_store,
         default_agent_id=settings.agent_id,
         default_org_id=settings.org_id,
     )
@@ -65,8 +82,20 @@ def _build_env_verifiers(
         jwt_public_key=jwt_pub,
         jwt_issuer=settings.auth_jwt_issuer,
         jwt_audience=settings.auth_jwt_audience,
+        revocation_store=revocation_store,
     )
     return mcp_verifier, a2a_verifier, effective_require_auth
+
+
+def _build_oauth_metadata(
+    settings: PerkfoldSettings, *, require_auth: bool
+) -> OAuthProtectedResourceMetadata | None:
+    if not (require_auth and settings.auth_jwt_issuer):
+        return None
+    return OAuthProtectedResourceMetadata(
+        resource=settings.resolved_base_url().rstrip("/"),
+        authorization_servers=[settings.auth_jwt_issuer],
+    )
 
 
 def create_app(
@@ -90,6 +119,12 @@ def create_app(
     cors_allow_origins: Sequence[str] = (),
     rate_limit_rpm: int | None = None,
     max_request_body_bytes: int | None = 1_048_576,
+    revocation_store: RevocationStore | None = None,
+    oauth_metadata: OAuthProtectedResourceMetadata | None = None,
+    webhook_hmac_secret: str | None = None,
+    a2a_webhook_dispatcher: WebhookDispatcher | None = None,
+    approval_notifier: ApprovalNotifier | None = None,
+    approval_webhook_url: str | None = None,
 ) -> FastAPI:
     """Create a standalone Perkfold OSS dual-protocol (MCP + A2A) FastAPI app."""
     container = build_container(
@@ -105,6 +140,9 @@ def create_app(
         default_org_id=default_org_id,
         x402_network=x402_network,
         x402_asset=x402_asset,
+        revocation_store=revocation_store,
+        webhook_hmac_secret=webhook_hmac_secret,
+        approval_notifier=approval_notifier,
     )
 
     def _active_agent_id() -> str:
@@ -118,10 +156,21 @@ def create_app(
         instructions="Perkfold OSS spend control, AP2 mandates, x402, and MPP authorization.",
         token_verifier=mcp_token_verifier,
         require_auth=require_auth,
+        oauth_metadata=oauth_metadata,
         protected_paths=("/mcp", "/oss"),
     )
-    register_mcp_tools(mcp, container.service, _active_agent_id)
+    register_mcp_tools(
+        mcp,
+        container.service,
+        _active_agent_id,
+        approval_notifier=container.approval_notifier,
+        default_approval_webhook_url=approval_webhook_url,
+    )
 
+    webhook_dispatcher = a2a_webhook_dispatcher or WebhookDispatcher(
+        hmac_secret=webhook_hmac_secret,
+        signing_key=signing_key,
+    )
     a2a = A2AServer(
         name="Perkfold OSS",
         description="Spend control, AP2 mandates, x402, and MPP settlement for AI agents.",
@@ -129,18 +178,29 @@ def create_app(
         version="0.1.0",
         auth_schemes=["bearer", "x402", "ap2-mandate"],
         store=container.a2a_store,
+        webhook_dispatcher=webhook_dispatcher,
         auth_verifier=a2a_auth_verifier,
         require_auth=require_auth,
     )
-    register_a2a_skills(a2a, container.service)
+    register_a2a_skills(
+        a2a,
+        container.service,
+        approval_notifier=container.approval_notifier,
+        default_approval_webhook_url=approval_webhook_url,
+    )
 
-    oss_router = build_oss_router(container.service)
+    oss_router = build_oss_router(
+        container.service, revocation_store=container.revocation_store
+    )
+    key_ring = KeyRing(active=signing_key) if signing_key is not None else None
     app = create_dual_protocol_app(
         title="Perkfold OSS",
         version="0.1.0",
         mcp_server=mcp,
         a2a_router=a2a.create_router(),
         extra_routers=[oss_router],
+        oauth_metadata=oauth_metadata,
+        key_ring=key_ring,
         readiness_checks={"database": container.check_readiness},
         cors_allow_origins=cors_allow_origins,
         rate_limit_rpm=rate_limit_rpm,
@@ -164,6 +224,7 @@ def create_app(
     app.state.ledger = container.ledger
     app.state.store = container.store
     app.state.a2a_store = container.a2a_store
+    app.state.revocation_store = container.revocation_store
     app.state.service = container.service
     app.state.mcp = mcp
     app.state.a2a = a2a
@@ -187,7 +248,11 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
     signing_pem = _read_optional_pem(settings.signing_key_path)
     signing_key = MLDSAKeyPair.from_private_pem(signing_pem) if signing_pem else None
     trust_public_key = _read_optional_pem(settings.trust_public_key_path)
-    mcp_verifier, a2a_verifier, require_auth = _build_env_verifiers(settings)
+    revocation_store = create_revocation_store(dsn)
+    mcp_verifier, a2a_verifier, require_auth = _build_env_verifiers(
+        settings, revocation_store=revocation_store
+    )
+    oauth_metadata = _build_oauth_metadata(settings, require_auth=require_auth)
 
     app = create_app(
         base_url=settings.resolved_base_url(),
@@ -207,6 +272,15 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         cors_allow_origins=settings.cors_allow_origins,
         rate_limit_rpm=settings.rate_limit_rpm,
         max_request_body_bytes=settings.max_request_body_bytes,
+        revocation_store=revocation_store,
+        oauth_metadata=oauth_metadata,
+        webhook_hmac_secret=settings.webhook_hmac_secret,
+        approval_webhook_url=settings.approval_webhook_url,
     )
     app.state.settings = settings
     return app
+
+
+def create_app_from_runtime_env() -> FastAPI:
+    """Zero-argument FastAPI factory entrypoint for multi-worker Uvicorn processes."""
+    return create_app_from_env(os.environ.get("AGENT_SUITE_ENV_FILE", ".env"))

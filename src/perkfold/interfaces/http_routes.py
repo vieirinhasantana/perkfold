@@ -5,15 +5,38 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from core_auth import RevocationStore
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import PlainTextResponse
 
 from perkfold.application.service import PerkfoldService
-from perkfold.interfaces.schemas import ApprovalDecisionBody, KillSwitchBody
+from perkfold.domain.entities import SpendPolicy
+from perkfold.interfaces.schemas import ApprovalDecisionBody, KillSwitchBody, RevocationBody
 
 
-def build_oss_router(service: PerkfoldService) -> APIRouter:
-    """Build local OSS REST endpoints for human approvals, kill switch, and CSV export."""
+def _register_revocation_routes(
+    router: APIRouter, revocation_store: RevocationStore | None
+) -> None:
+    if revocation_store is None:
+        return
+
+    @router.post("/revocations")
+    async def revoke_item(body: RevocationBody) -> dict[str, str | None]:
+        await asyncio.to_thread(revocation_store.revoke, body.item_id, reason=body.reason)
+        return {"revoked": body.item_id, "reason": body.reason}
+
+    @router.get("/revocations")
+    async def list_revocations() -> dict[str, list[str]]:
+        items = await asyncio.to_thread(revocation_store.list_revoked)
+        return {"revoked_ids": items}
+
+
+def build_oss_router(
+    service: PerkfoldService,
+    *,
+    revocation_store: RevocationStore | None = None,
+) -> APIRouter:
+    """Build local OSS REST endpoints for approvals, kill switch, revocations, and CSV export."""
     router = APIRouter(prefix="/oss", tags=["perkfold-oss"])
 
     @router.post("/approvals/{approval_id}/decision")
@@ -33,6 +56,31 @@ def build_oss_router(service: PerkfoldService) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @router.get("/approvals")
+    async def list_approvals(
+        agent_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(
+            service.list_approvals, agent_id=agent_id, status=status
+        )
+        return [r.model_dump(mode="json") for r in rows]
+
+    @router.get("/policies/{agent_id}")
+    async def get_policy(agent_id: str) -> dict[str, Any]:
+        pol = await asyncio.to_thread(service.get_policy, agent_id)
+        return pol.model_dump(mode="json")
+
+    @router.put("/policies/{agent_id}")
+    async def put_policy(agent_id: str, policy: SpendPolicy) -> dict[str, Any]:
+        updated = policy.model_copy(update={"agent_id": agent_id})
+        saved = await asyncio.to_thread(service.upsert_policy, updated)
+        return saved.model_dump(mode="json")
+
+    @router.post("/reservations/expire")
+    async def expire_reservations() -> dict[str, int]:
+        count = await asyncio.to_thread(service.expire_pending_reservations)
+        return {"expired": count}
+
     @router.post("/kill-switch")
     async def set_kill_switch(body: KillSwitchBody) -> dict[str, Any]:
         updated = await asyncio.to_thread(service.set_kill_switch, body.agent_id, body.enabled)
@@ -43,4 +91,5 @@ def build_oss_router(service: PerkfoldService) -> APIRouter:
         csv_text = await asyncio.to_thread(service.export_transactions_csv, agent_id=agent_id)
         return PlainTextResponse(content=csv_text, media_type="text/csv")
 
+    _register_revocation_routes(router, revocation_store)
     return router

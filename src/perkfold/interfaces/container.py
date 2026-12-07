@@ -8,12 +8,13 @@ from dataclasses import dataclass
 
 import httpx
 from core_a2a import TaskStore, create_task_store
-from core_auth import MLDSAKeyPair, PublicKeyInput
+from core_auth import MLDSAKeyPair, PublicKeyInput, RevocationStore, create_revocation_store
 from core_x402 import HTTPFacilitatorClient, InMemoryFacilitator, PaymentSettler
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import LedgerPort, PerkfoldRepository
+from perkfold.domain.ports import ApprovalNotifier, LedgerPort, PerkfoldRepository
+from perkfold.infrastructure.gateways.approval_notifier import A2AApprovalNotifier
 from perkfold.infrastructure.gateways.x402_gateway import HttpxX402Gateway
 from perkfold.infrastructure.persistence.factory import (
     create_perkfold_ledger,
@@ -28,8 +29,10 @@ class PerkfoldContainer:
     ledger: LedgerPort
     store: PerkfoldRepository
     a2a_store: TaskStore
+    revocation_store: RevocationStore
     settler: PaymentSettler
     gateway: HttpxX402Gateway
+    approval_notifier: ApprovalNotifier
     service: PerkfoldService
 
     def check_readiness(self) -> bool:
@@ -44,12 +47,20 @@ class PerkfoldContainer:
         close_a2a = getattr(self.a2a_store, "close", None)
         if callable(close_a2a):
             close_a2a()
+        close_rev = getattr(self.revocation_store, "close", None)
+        if callable(close_rev):
+            close_rev()
 
     async def aclose(self) -> None:
-        """Close async x402 facilitator clients and persistence stores cleanly."""
+        """Close async x402 facilitator clients, notifier, and persistence stores cleanly."""
         aclose_settler = getattr(self.settler, "aclose", None)
         if callable(aclose_settler):
             res = aclose_settler()
+            if inspect.isawaitable(res):
+                await res
+        aclose_notifier = getattr(self.approval_notifier, "aclose", None)
+        if callable(aclose_notifier):
+            res = aclose_notifier()
             if inspect.isawaitable(res):
                 await res
         await asyncio.to_thread(self.close)
@@ -69,6 +80,9 @@ def build_container(
     default_org_id: str = "local",
     x402_network: str = "base-sepolia",
     x402_asset: str = "USDC",
+    revocation_store: RevocationStore | None = None,
+    webhook_hmac_secret: str | None = None,
+    approval_notifier: ApprovalNotifier | None = None,
 ) -> PerkfoldContainer:
     """Instantiate SQLite or PostgreSQL adapters and wire them into PerkfoldService."""
     resolved_policy = policy or SpendPolicy()
@@ -76,6 +90,7 @@ def build_container(
     ledger = create_perkfold_ledger(dsn)
     store = create_perkfold_store(dsn)
     a2a_store = create_task_store(dsn)
+    resolved_revocation = revocation_store or create_revocation_store(dsn)
     if x402_settler is not None:
         settler = x402_settler
     elif x402_facilitator_url:
@@ -100,12 +115,20 @@ def build_container(
         trust_public_key=trust_public_key,
         x402_gateway=gateway,
         default_org_id=default_org_id,
+        revocation_store=resolved_revocation,
+    )
+    resolved_notifier: ApprovalNotifier = approval_notifier or A2AApprovalNotifier(
+        hmac_secret=webhook_hmac_secret,
+        signing_key=service.signing_key,
+        transport=x402_transport,
     )
     return PerkfoldContainer(
         ledger=ledger,
         store=store,
         a2a_store=a2a_store,
+        revocation_store=resolved_revocation,
         settler=settler,
         gateway=gateway,
+        approval_notifier=resolved_notifier,
         service=service,
     )

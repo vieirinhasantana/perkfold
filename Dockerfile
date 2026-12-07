@@ -43,6 +43,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PERKFOLD_HOST=0.0.0.0 \
     PERKFOLD_PORT=8001 \
+    PERKFOLD_WORKERS=1 \
     PERKFOLD_DB_PATH=/data/perkfold.db \
     PERKFOLD_POLICY_PATH=/app/policy.yaml
 
@@ -50,6 +51,6 @@ USER appuser
 EXPOSE 8001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request; port = os.environ.get('PERKFOLD_PORT', '8001'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3)"]
+    CMD ["python", "-c", "import os, urllib.request; port = os.environ.get('PERKFOLD_PORT', '8001'); urllib.request.urlopen(f'http://127.0.0.1:{port}/ready', timeout=3)"]
 
 CMD ["python", "-m", "perkfold"]

@@ -131,3 +131,91 @@ async def test_perkfold_production_hardening_auth_persistence_and_ops(tmp_path: 
             for _ in range(5)
         ]
         assert 429 in statuses
+
+
+async def test_perkfold_jwks_oauth_revocation_and_cli_workers(tmp_path: Path) -> None:
+    from perkfold.interfaces.cli import build_parser
+
+    keys = MLDSAKeyPair.generate()
+    sign_pem = tmp_path / "sign.pem"
+    pub_pem = tmp_path / "pub.pem"
+    sign_pem.write_text(keys.private_pem(), encoding="utf-8")
+    pub_pem.write_text(keys.public_pem(), encoding="utf-8")
+
+    db_path = tmp_path / "perkfold_rev.db"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"PERKFOLD_DB_PATH={db_path}",
+                f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
+                "PERKFOLD_REQUIRE_AUTH=true",
+                "PERKFOLD_AUTH_API_KEYS=pk-admin",
+                f"PERKFOLD_AUTH_JWT_PUBLIC_KEY_PATH={pub_pem}",
+                "PERKFOLD_AUTH_JWT_ISSUER=https://auth.perkfold.local",
+                "PERKFOLD_WEBHOOK_HMAC_SECRET=hook-sec",
+                "PERKFOLD_WORKERS=4",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = PerkfoldSettings.from_env(env_file)
+    assert settings.workers == 4
+    assert settings.webhook_hmac_secret == "hook-sec"
+    assert build_parser().parse_args(["--workers", "3"]).workers == 3
+
+    jwt_tok = sign_jwt(
+        {"agent_id": "rev-agent", "jti": "jti-rev-1"},
+        keys,
+        issuer="https://auth.perkfold.local",
+        subject="rev-agent",
+    )
+
+    app = create_app_from_env(env_file)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        jwks = await client.get("/.well-known/jwks.json")
+        assert jwks.status_code == 200
+        assert any(k["kid"] == keys.key_id for k in jwks.json()["keys"])
+
+        oauth_meta = await client.get("/.well-known/oauth-protected-resource")
+        assert oauth_meta.status_code == 200
+        assert oauth_meta.json()["authorization_servers"] == ["https://auth.perkfold.local"]
+
+        ok_before = await client.post(
+            "/mcp",
+            headers={**_MCP_HEADERS, "Authorization": f"Bearer {jwt_tok}"},
+            json=_MCP_LIST_BODY,
+        )
+        assert ok_before.status_code == 200
+
+        rev_resp = await client.post(
+            "/oss/revocations",
+            headers={"X-API-Key": "pk-admin"},
+            json={"item_id": "jti-rev-1", "reason": "compromised"},
+        )
+        assert rev_resp.status_code == 200
+        assert rev_resp.json()["revoked"] == "jti-rev-1"
+
+        listed = await client.get("/oss/revocations", headers={"X-API-Key": "pk-admin"})
+        assert listed.status_code == 200
+        assert "jti-rev-1" in listed.json()["revoked_ids"]
+
+        mcp_revoked = await client.post(
+            "/mcp",
+            headers={**_MCP_HEADERS, "Authorization": f"Bearer {jwt_tok}"},
+            json=_MCP_LIST_BODY,
+        )
+        assert mcp_revoked.status_code == 401
+
+        a2a_revoked = await client.post(
+            "/a2a/tasks",
+            headers={"Authorization": f"Bearer {jwt_tok}"},
+            json={"caller_agent_id": "rev-agent", "skill_id": "budget-status"},
+        )
+        assert a2a_revoked.status_code == 401

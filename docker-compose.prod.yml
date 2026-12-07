@@ -1,0 +1,59 @@
+services:
+  perkfold:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agent-suite-perkfold:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PERKFOLD_HOST: 0.0.0.0
+      PERKFOLD_PORT: 8001
+      PERKFOLD_WORKERS: ${PERKFOLD_WORKERS:-2}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-perkfold}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-perkfold}
+      PERKFOLD_REQUIRE_AUTH: "true"
+      PERKFOLD_AUTH_API_KEYS: ${PERKFOLD_AUTH_API_KEYS:?Set PERKFOLD_AUTH_API_KEYS}
+      PERKFOLD_RATE_LIMIT_RPM: ${PERKFOLD_RATE_LIMIT_RPM:-120}
+      PERKFOLD_MAX_BODY_BYTES: ${PERKFOLD_MAX_BODY_BYTES:-1048576}
+      PERKFOLD_CORS_ORIGINS: ${PERKFOLD_CORS_ORIGINS:-}
+      PERKFOLD_WEBHOOK_HMAC_SECRET: ${PERKFOLD_WEBHOOK_HMAC_SECRET:-}
+      AGENT_SUITE_LOG_JSON: "true"
+    ports:
+      - "${PERKFOLD_PORT:-8001}:8001"
+    volumes:
+      - perkfold_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; port = os.environ.get('PERKFOLD_PORT', '8001'); urllib.request.urlopen(f'http://127.0.0.1:{port}/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-perkfold}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-perkfold}
+    volumes:
+      - perkfold_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perkfold} -d ${POSTGRES_DB:-perkfold}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  perkfold_data:
+  perkfold_pgdata:

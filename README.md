@@ -59,9 +59,9 @@ kill_switch: false
 
 | Protocol | Surface |
 | :--- | :--- |
-| MCP tools | `perkfold_get_budget`, `perkfold_check_policy`, `perkfold_request_approval`, `perkfold_issue_credential`, `perkfold_pay_x402`, `perkfold_open_mpp_session`, `perkfold_close_mpp_session` |
-| A2A skills | `budget-status`, `check-policy`, `request-approval`, `issue-credential` |
-| REST | `POST /oss/approvals/{id}/decision`, `POST /oss/kill-switch`, `GET /oss/transactions/export.csv`, `GET /health` |
+| MCP tools | `perkfold_get_budget`, `perkfold_check_policy`, `perkfold_issue_intent_mandate`, `perkfold_issue_cart_mandate`, `perkfold_request_approval`, `perkfold_issue_credential`, `perkfold_pay_x402`, `perkfold_open_mpp_session`, `perkfold_charge_mpp_session`, `perkfold_close_mpp_session` |
+| A2A skills | `budget-status`, `check-policy`, `request-approval`, `issue-credential`, `pay-x402`, `open-mpp-session`, `charge-mpp-session`, `close-mpp-session` |
+| REST & Ops | `GET /oss/approvals`, `POST /oss/approvals/{id}/decision`, `GET/PUT /oss/policies/{agent_id}`, `POST /oss/kill-switch`, `POST /oss/reservations/expire`, `GET /oss/transactions/export.csv`, `POST/GET /oss/revocations`, `GET /.well-known/jwks.json`, `GET /.well-known/oauth-protected-resource`, `GET /health`, `GET /ready`, `GET /metrics` |
 
 ## Configuration
 
@@ -76,9 +76,14 @@ Copy `.env.example` to `.env`. OS environment variables override `.env`.
 | `PERKFOLD_DB_PATH` | `./perkfold.db` | SQLite file |
 | `DATABASE_URL` / `PERKFOLD_DATABASE_URL` | – | PostgreSQL DSN (takes precedence over SQLite) |
 | `PERKFOLD_POLICY_PATH` | `./policy.yaml` | Policy file, loaded if it exists |
-| `PERKFOLD_SIGNING_KEY_PATH` | – | ML-DSA-65 private key (PEM) for mandates |
+| `PERKFOLD_SIGNING_KEY_PATH` | – | ML-DSA-65 private key (PEM) for mandates & JWKS |
 | `PERKFOLD_TRUST_PUBLIC_KEY_PATH` | – | Public key (PEM) to verify trust badges |
-| `X402_NETWORK` / `X402_ASSET` | `base-sepolia` / `USDC` | x402 defaults |
+| `PERKFOLD_REQUIRE_AUTH` | `false` | Require Bearer JWT or `X-API-Key` on `/mcp`, `/a2a/*`, `/oss/*` |
+| `PERKFOLD_AUTH_API_KEYS` | – | Comma-separated API keys for service-to-service auth |
+| `PERKFOLD_AUTH_JWT_PUBLIC_KEY_PATH`, `PERKFOLD_AUTH_JWT_ISSUER`, `PERKFOLD_AUTH_JWT_AUDIENCE` | – | ML-DSA-65 JWT verification + OAuth resource metadata |
+| `PERKFOLD_CORS_ORIGINS`, `PERKFOLD_RATE_LIMIT_RPM`, `PERKFOLD_MAX_BODY_BYTES` | – / – / `1048576` | Edge CORS, per-client rate limiting, and body cap |
+| `PERKFOLD_WEBHOOK_HMAC_SECRET`, `PERKFOLD_APPROVAL_WEBHOOK_URL`, `PERKFOLD_WORKERS`, `AGENT_SUITE_LOG_JSON` | – / – / `1` / `false` | Signed A2A/human approval webhooks, multi-worker Uvicorn, JSON logs |
+| `X402_NETWORK`, `X402_ASSET`, `X402_FACILITATOR_URL` | `base-sepolia` / `USDC` / – | x402 defaults and remote facilitator endpoint |
 
 ## PostgreSQL
 
@@ -93,9 +98,9 @@ uv run python -m perkfold
 Slim multi-stage image (`python:3.12-slim`), non-root user, data in `/data`:
 
 ```bash
-docker compose up --build                       # SQLite
-DATABASE_URL=postgresql://perkfold:perkfold@postgres:5432/perkfold \
-  docker compose --profile postgres up --build  # PostgreSQL
+docker compose up --build                       # SQLite (dev/local)
+POSTGRES_PASSWORD=secret PERKFOLD_AUTH_API_KEYS=pk-prod-key \
+  docker compose -f docker-compose.prod.yml up -d --build  # Production (PostgreSQL + auth + workers)
 ```
 
 ## Architecture

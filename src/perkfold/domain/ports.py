@@ -93,6 +93,10 @@ class PerkfoldRepository(Protocol):
 
     def save_approval(self, record: ApprovalRecord) -> ApprovalRecord: ...
 
+    def list_approvals(
+        self, *, agent_id: str | None = None, status: str | None = None
+    ) -> list[ApprovalRecord]: ...
+
     def get_mpp_by_idempotency_key(self, idempotency_key: str) -> MPPSessionRecord | None: ...
 
     def get_mpp_session(self, session_id: str) -> MPPSessionRecord | None: ...
@@ -127,3 +131,12 @@ class X402PaymentGateway(Protocol):
         authorize: X402AuthorizeCallback,
         transport_override: Any = None,
     ) -> X402CallResult: ...
+
+
+@runtime_checkable
+class ApprovalNotifier(Protocol):
+    """Port sending pending human approval notifications to an external webhook."""
+
+    async def notify_pending_approval(
+        self, record: ApprovalRecord, *, target_url: str
+    ) -> bool: ...

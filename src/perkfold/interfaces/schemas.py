@@ -17,3 +17,10 @@ class KillSwitchBody(BaseModel):
 
     agent_id: str
     enabled: bool
+
+
+class RevocationBody(BaseModel):
+    """Payload for POST /oss/revocations."""
+
+    item_id: str
+    reason: str | None = None

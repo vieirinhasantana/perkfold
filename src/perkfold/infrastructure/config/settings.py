@@ -95,6 +95,17 @@ def _load_hardening_env(raw: Mapping[str, str], *, prefix: str) -> dict[str, obj
         ("auth_jwt_audience", f"{prefix}_AUTH_JWT_AUDIENCE", "AGENT_SUITE_AUTH_JWT_AUDIENCE"),
         ("rate_limit_rpm", f"{prefix}_RATE_LIMIT_RPM", "AGENT_SUITE_RATE_LIMIT_RPM"),
         ("max_request_body_bytes", f"{prefix}_MAX_BODY_BYTES", "AGENT_SUITE_MAX_BODY_BYTES"),
+        (
+            "webhook_hmac_secret",
+            f"{prefix}_WEBHOOK_HMAC_SECRET",
+            "AGENT_SUITE_WEBHOOK_HMAC_SECRET",
+        ),
+        ("workers", f"{prefix}_WORKERS", "AGENT_SUITE_WORKERS"),
+        (
+            "approval_webhook_url",
+            f"{prefix}_APPROVAL_WEBHOOK_URL",
+            "AGENT_SUITE_APPROVAL_WEBHOOK_URL",
+        ),
     )
     for field_name, specific_key, shared_key in opt_map:
         val = _first_nonempty(raw, specific_key, shared_key)
@@ -130,6 +141,9 @@ class PerkfoldSettings(BaseModel):
     rate_limit_rpm: int | None = Field(default=None, ge=1)
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024)
     log_json: bool = False
+    webhook_hmac_secret: str | None = None
+    approval_webhook_url: str | None = None
+    workers: int = Field(default=1, ge=1, le=64)
 
     def resolved_base_url(self) -> str:
         """Return explicit base_url or construct http://<host>:<port>."""

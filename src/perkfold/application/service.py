@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from core_auth import MLDSAKeyPair, PublicKeyInput
+from core_auth import MLDSAKeyPair, PublicKeyInput, RevocationStore
 
 from perkfold.application.use_cases.approvals import ApprovalUseCases
 from perkfold.application.use_cases.budget import BudgetUseCases
@@ -33,6 +33,7 @@ class PerkfoldService:
         trust_public_key: PublicKeyInput | None = None,
         x402_gateway: X402PaymentGateway | None = None,
         default_org_id: str = "local",
+        revocation_store: RevocationStore | None = None,
     ) -> None:
         self.ledger = ledger
         self.store = store
@@ -51,6 +52,7 @@ class PerkfoldService:
             store=store,
             budget=self._budget,
             signing_key=self.signing_key,
+            revocation_store=revocation_store,
         )
         self._mpp = MPPSessionUseCases(ledger=ledger, store=store, budget=self._budget)
         self._x402 = X402PaymentUseCase(
@@ -90,6 +92,46 @@ class PerkfoldService:
             trust_attestation=trust_attestation,
         )
 
+    def issue_intent_mandate(
+        self,
+        agent_id: str,
+        *,
+        max_amount: Decimal | int | str,
+        currency: str,
+        allowed_domains: list[str] | None = None,
+        expires_in_seconds: int = 3600,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._approvals.issue_intent_mandate(
+            agent_id,
+            max_amount=max_amount,
+            currency=currency,
+            allowed_domains=allowed_domains,
+            expires_in_seconds=expires_in_seconds,
+            task_id=task_id,
+        )
+
+    def issue_cart_mandate(
+        self,
+        agent_id: str,
+        *,
+        merchant: str,
+        domain: str,
+        amount: Decimal | int | str,
+        currency: str,
+        parent_intent_jwt: str,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._approvals.issue_cart_mandate(
+            agent_id,
+            merchant=merchant,
+            domain=domain,
+            amount=amount,
+            currency=currency,
+            parent_intent_jwt=parent_intent_jwt,
+            task_id=task_id,
+        )
+
     def request_approval(
         self,
         agent_id: str,
@@ -103,6 +145,7 @@ class PerkfoldService:
         task_id: str | None = None,
         trust_attestation: str | None = None,
         webhook_url: str | None = None,
+        parent_mandate_jwt: str | None = None,
     ) -> ApprovalRecord:
         return self._approvals.request_approval(
             agent_id,
@@ -115,7 +158,21 @@ class PerkfoldService:
             task_id=task_id,
             trust_attestation=trust_attestation,
             webhook_url=webhook_url,
+            parent_mandate_jwt=parent_mandate_jwt,
         )
+
+    def list_approvals(
+        self, *, agent_id: str | None = None, status: str | None = None
+    ) -> list[ApprovalRecord]:
+        return self.store.list_approvals(agent_id=agent_id, status=status)
+
+    def expire_pending_reservations(self) -> int:
+        expire_fn = getattr(self.ledger, "expire_stale_reservations", None) or getattr(
+            self.ledger, "expire_reservations", None
+        )
+        if callable(expire_fn):
+            return int(expire_fn())
+        return 0
 
     def resolve_approval(
         self, approval_id: str, *, approved: bool, reason: str | None = None

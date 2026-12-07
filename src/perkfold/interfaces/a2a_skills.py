@@ -3,15 +3,90 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from core_a2a import A2AServer, InputRequired, TaskEnvelope, TaskRecord
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import PolicyDecision
+from perkfold.domain.ports import ApprovalNotifier
+
+logger = logging.getLogger(__name__)
 
 
-def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
+def _register_payment_skills(a2a: A2AServer, service: PerkfoldService) -> None:
+    @a2a.skill(
+        id="pay-x402",
+        name="Pay x402",
+        description="Execute an HTTP 402-protected request after PolicyEngine authorization.",
+        require_idempotency=True,
+    )
+    async def pay_x402_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        raw_body = envelope.input.get("body")
+        body = raw_body if isinstance(raw_body, dict) else None
+        return await service.pay_x402(
+            envelope.caller_agent_id,
+            url=str(envelope.input["url"]),
+            idempotency_key=str(envelope.idempotency_key),
+            method=str(envelope.input.get("method", "GET")),
+            body=body,
+            domain=envelope.input.get("domain"),
+            category=str(envelope.input.get("category", "")),
+            task_id=task.task_id,
+            trust_attestation=envelope.trust_attestation,
+        )
+
+    @a2a.skill(
+        id="open-mpp-session",
+        name="Open MPP Session",
+        description="Open a pre-authorized streaming micropayment session (MPP).",
+        require_idempotency=True,
+    )
+    async def open_mpp_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        sess = await asyncio.to_thread(
+            service.open_mpp_session,
+            envelope.caller_agent_id,
+            merchant=str(envelope.input["merchant"]),
+            domain=str(envelope.input["domain"]),
+            max_amount=str(envelope.input["max_amount"]),
+            currency=str(envelope.input["currency"]),
+            idempotency_key=str(envelope.idempotency_key),
+            task_id=task.task_id,
+        )
+        return sess.model_dump(mode="json")
+
+    @a2a.skill(
+        id="charge-mpp-session",
+        name="Charge MPP Session",
+        description="Charge an incremental amount against an open MPP session.",
+    )
+    async def charge_mpp_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        sess = await asyncio.to_thread(
+            service.charge_mpp_session,
+            str(envelope.input["session_id"]),
+            amount=str(envelope.input["amount"]),
+        )
+        return sess.model_dump(mode="json")
+
+    @a2a.skill(
+        id="close-mpp-session",
+        name="Close MPP Session",
+        description="Close an MPP session, settling spend and releasing unused budget.",
+    )
+    async def close_mpp_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            service.close_mpp_session, str(envelope.input["session_id"])
+        )
+
+
+def register_a2a_skills(
+    a2a: A2AServer,
+    service: PerkfoldService,
+    *,
+    approval_notifier: ApprovalNotifier | None = None,
+    default_approval_webhook_url: str | None = None,
+) -> None:
     """Register all Perkfold A2A skills onto an A2AServer."""
 
     @a2a.skill(
@@ -57,6 +132,7 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
             )
             return resolved.model_dump(mode="json")
 
+        target_hook = envelope.webhook_url or default_approval_webhook_url
         rec = await asyncio.to_thread(
             service.request_approval,
             envelope.caller_agent_id,
@@ -68,9 +144,15 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
             category=str(envelope.input.get("category", "")),
             task_id=task.task_id,
             trust_attestation=envelope.trust_attestation,
-            webhook_url=envelope.webhook_url,
+            webhook_url=target_hook,
+            parent_mandate_jwt=envelope.input.get("parent_mandate_jwt"),
         )
         if rec.status == PolicyDecision.PENDING_HUMAN.value:
+            if approval_notifier is not None and target_hook:
+                try:
+                    await approval_notifier.notify_pending_approval(rec, target_url=target_hook)
+                except Exception as exc:
+                    logger.warning("Pending approval webhook failed for %s: %s", rec.id, exc)
             return InputRequired(
                 prompt="Human approval required for spend above automatic threshold.",
                 metadata={"approval_id": rec.id, "reservation_id": rec.reservation_id},
@@ -93,3 +175,5 @@ def register_a2a_skills(a2a: A2AServer, service: PerkfoldService) -> None:
             approval_id=envelope.input.get("approval_id"),
             ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
         )
+
+    _register_payment_skills(a2a, service)

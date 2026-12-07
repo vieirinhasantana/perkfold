@@ -224,6 +224,23 @@ class PerkfoldStore:
             )
             return record.model_copy(deep=True)
 
+    def list_approvals(
+        self, *, agent_id: str | None = None, status: str | None = None
+    ) -> list[ApprovalRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        sql = f"SELECT * FROM approvals {where}ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_approval(r) for r in rows]
+
     @staticmethod
     def _row_to_mpp(row: sqlite3.Row) -> MPPSessionRecord:
         return MPPSessionRecord(

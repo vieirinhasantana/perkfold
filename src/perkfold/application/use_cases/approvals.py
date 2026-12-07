@@ -8,8 +8,8 @@ from decimal import Decimal
 from typing import Any
 
 from core_ap2 import AP2MandatePayload, MandateType, sign_mandate, verify_mandate
-from core_auth import MLDSAKeyPair, sign_jwt
-from core_ledger import InsufficientBudgetError, to_micros
+from core_auth import MLDSAKeyPair, RevocationStore, sign_jwt
+from core_ledger import InsufficientBudgetError, InvalidReservationStateError, to_micros
 
 from perkfold.application.use_cases.budget import BudgetUseCases
 from perkfold.domain.entities import ApprovalRecord, PolicyDecision
@@ -27,11 +27,115 @@ class ApprovalUseCases:
         store: PerkfoldRepository,
         budget: BudgetUseCases,
         signing_key: MLDSAKeyPair,
+        revocation_store: RevocationStore | None = None,
     ) -> None:
         self._ledger = ledger
         self._store = store
         self._budget = budget
         self._signing_key = signing_key
+        self._revocation_store = revocation_store
+
+    def _sign_and_store_mandate(self, payload: AP2MandatePayload) -> tuple[str, str, str]:
+        signed = sign_mandate(payload, self._signing_key, issuer="perkfold-oss")
+        self._store.save_mandate(
+            mandate_id=payload.mandate_id,
+            agent_id=payload.agent_id,
+            mandate_type=payload.mandate_type.value,
+            mandate_hash=signed.hash,
+            max_amount=payload.max_amount_micros,
+            expires_at=payload.expires_at,
+            signed_jwt=signed.jwt,
+        )
+        return payload.mandate_id, signed.hash, signed.jwt
+
+    def issue_intent_mandate(
+        self,
+        agent_id: str,
+        *,
+        max_amount: Decimal | int | str,
+        currency: str,
+        allowed_domains: list[str] | None = None,
+        expires_in_seconds: int = 3600,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Issue and store a signed AP2 INTENT mandate for downstream Cart/Payment mandates."""
+        if self._budget.get_policy(agent_id).kill_switch:
+            raise PermissionError("Kill switch is active")
+        now = datetime.now(UTC)
+        payload = AP2MandatePayload(
+            mandate_id=f"mnd_{uuid.uuid4().hex[:12]}",
+            mandate_type=MandateType.INTENT,
+            agent_id=agent_id,
+            max_amount_micros=to_micros(max_amount),
+            currency=currency.upper(),
+            allowed_domains=list(allowed_domains or []),
+            task_id=task_id,
+            issued_at=now,
+            expires_at=now + timedelta(seconds=max(60, expires_in_seconds)),
+        )
+        mandate_id, mandate_hash, jwt_token = self._sign_and_store_mandate(payload)
+        return {
+            "mandate_id": mandate_id,
+            "mandate_type": MandateType.INTENT.value,
+            "mandate_hash": mandate_hash,
+            "ap2_mandate_jwt": jwt_token,
+            "expires_at": payload.expires_at.isoformat(),
+        }
+
+    def issue_cart_mandate(
+        self,
+        agent_id: str,
+        *,
+        merchant: str,
+        domain: str,
+        amount: Decimal | int | str,
+        currency: str,
+        parent_intent_jwt: str,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Issue a signed AP2 CART mandate chained cryptographically to an INTENT mandate."""
+        if self._budget.get_policy(agent_id).kill_switch:
+            raise PermissionError("Kill switch is active")
+        parent = verify_mandate(
+            parent_intent_jwt,
+            self._signing_key,
+            expected_type=MandateType.INTENT,
+            expected_agent_id=agent_id,
+            revocation_store=self._revocation_store,
+        )
+        amount_micros = to_micros(amount)
+        if amount_micros > parent.max_amount_micros:
+            raise PermissionError("Cart amount exceeds parent Intent mandate cap")
+        if currency.upper() != parent.currency.upper():
+            raise PermissionError("Cart currency does not match parent Intent mandate")
+        if parent.allowed_domains and domain.lower() not in {
+            d.lower() for d in parent.allowed_domains
+        }:
+            raise PermissionError(f"Domain {domain!r} not allowed by parent Intent mandate")
+
+        now = datetime.now(UTC)
+        payload = AP2MandatePayload(
+            mandate_id=f"mnd_{uuid.uuid4().hex[:12]}",
+            mandate_type=MandateType.CART,
+            agent_id=agent_id,
+            max_amount_micros=amount_micros,
+            currency=currency.upper(),
+            merchant=merchant,
+            allowed_domains=[domain],
+            parent_mandate_hash=parent.mandate_hash(),
+            task_id=task_id,
+            issued_at=now,
+            expires_at=min(parent.expires_at, now + timedelta(minutes=30)),
+        )
+        mandate_id, mandate_hash, jwt_token = self._sign_and_store_mandate(payload)
+        return {
+            "mandate_id": mandate_id,
+            "mandate_type": MandateType.CART.value,
+            "mandate_hash": mandate_hash,
+            "parent_mandate_hash": payload.parent_mandate_hash,
+            "ap2_mandate_jwt": jwt_token,
+            "expires_at": payload.expires_at.isoformat(),
+        }
 
     def _issue_ap2_mandate(
         self,
@@ -42,6 +146,7 @@ class ApprovalUseCases:
         amount_micros: int,
         currency: str,
         task_id: str | None,
+        parent_mandate_hash: str | None = None,
     ) -> tuple[str, str]:
         now = datetime.now(UTC)
         mandate_id = f"mnd_{uuid.uuid4().hex[:12]}"
@@ -53,21 +158,13 @@ class ApprovalUseCases:
             currency=currency.upper(),
             merchant=merchant,
             allowed_domains=[domain],
+            parent_mandate_hash=parent_mandate_hash,
             task_id=task_id,
             issued_at=now,
             expires_at=now + timedelta(minutes=15),
         )
-        signed = sign_mandate(payload, self._signing_key, issuer="perkfold-oss")
-        self._store.save_mandate(
-            mandate_id=mandate_id,
-            agent_id=agent_id,
-            mandate_type=MandateType.PAYMENT.value,
-            mandate_hash=signed.hash,
-            max_amount=amount_micros,
-            expires_at=payload.expires_at,
-            signed_jwt=signed.jwt,
-        )
-        return mandate_id, signed.jwt
+        _, _, jwt_token = self._sign_and_store_mandate(payload)
+        return mandate_id, jwt_token
 
     def _save_denied_approval(
         self,
@@ -104,6 +201,33 @@ class ApprovalUseCases:
             )
         )
 
+    def _validate_parent_mandate(
+        self,
+        parent_mandate_jwt: str,
+        *,
+        agent_id: str,
+        domain: str,
+        amount_micros: int,
+        currency: str,
+    ) -> str:
+        parent = verify_mandate(
+            parent_mandate_jwt,
+            self._signing_key,
+            expected_agent_id=agent_id,
+            revocation_store=self._revocation_store,
+        )
+        if parent.mandate_type not in (MandateType.INTENT, MandateType.CART):
+            raise PermissionError("Parent mandate must be INTENT or CART")
+        if amount_micros > parent.max_amount_micros:
+            raise PermissionError("Requested amount exceeds parent mandate cap")
+        if currency.upper() != parent.currency.upper():
+            raise PermissionError("Currency does not match parent mandate")
+        if parent.allowed_domains and domain.lower() not in {
+            d.lower() for d in parent.allowed_domains
+        }:
+            raise PermissionError(f"Domain {domain!r} not allowed by parent mandate")
+        return parent.mandate_hash()
+
     def request_approval(
         self,
         agent_id: str,
@@ -117,6 +241,7 @@ class ApprovalUseCases:
         task_id: str | None = None,
         trust_attestation: str | None = None,
         webhook_url: str | None = None,
+        parent_mandate_jwt: str | None = None,
     ) -> ApprovalRecord:
         existing = self._store.get_approval_by_idempotency_key(idempotency_key)
         if existing is not None:
@@ -124,6 +249,34 @@ class ApprovalUseCases:
 
         policy = self._budget.get_policy(agent_id)
         amount_micros = to_micros(amount)
+        now = datetime.now(UTC)
+        approval_id = f"apr_{uuid.uuid4().hex[:12]}"
+        parent_hash: str | None = None
+        if parent_mandate_jwt is not None:
+            try:
+                parent_hash = self._validate_parent_mandate(
+                    parent_mandate_jwt,
+                    agent_id=agent_id,
+                    domain=domain,
+                    amount_micros=amount_micros,
+                    currency=currency,
+                )
+            except Exception as exc:
+                return self._save_denied_approval(
+                    approval_id=approval_id,
+                    agent_id=agent_id,
+                    merchant=merchant,
+                    domain=domain,
+                    category=category,
+                    amount_micros=amount_micros,
+                    currency=currency,
+                    idempotency_key=idempotency_key,
+                    task_id=task_id,
+                    webhook_url=webhook_url,
+                    reason=str(exc),
+                    now=now,
+                )
+
         check = PolicyEngine.evaluate(
             policy,
             self._ledger,
@@ -134,8 +287,6 @@ class ApprovalUseCases:
             trust_attestation=trust_attestation,
             trust_public_key=self._budget.trust_public_key,
         )
-        now = datetime.now(UTC)
-        approval_id = f"apr_{uuid.uuid4().hex[:12]}"
 
         if check.decision == PolicyDecision.DENIED:
             return self._save_denied_approval(
@@ -191,6 +342,7 @@ class ApprovalUseCases:
                 amount_micros=amount_micros,
                 currency=currency.upper(),
                 task_id=task_id,
+                parent_mandate_hash=parent_hash,
             )
 
         return self._store.save_approval(
@@ -291,7 +443,12 @@ class ApprovalUseCases:
             self._signing_key,
             expected_type=MandateType.PAYMENT,
             expected_agent_id=agent_id,
+            revocation_store=self._revocation_store,
         )
+        if self._revocation_store is not None and self._revocation_store.is_revoked(
+            mandate.mandate_id
+        ):
+            raise PermissionError("Mandate has been revoked")
         credential_token = sign_jwt(
             {
                 "jti": f"cred_{uuid.uuid4().hex[:12]}",
@@ -307,14 +464,18 @@ class ApprovalUseCases:
             expires_in_seconds=900,
         )
         if resolved_approval and resolved_approval.reservation_id:
-            self._ledger.settle(
-                resolved_approval.reservation_id,
-                protocol="acp",
-                merchant=mandate.merchant or "checkout",
-                mandate_id=mandate.mandate_id,
-                mandate_hash=mandate.mandate_hash(),
-                actual_amount_micros=mandate.max_amount_micros,
-            )
+            try:
+                self._ledger.settle(
+                    resolved_approval.reservation_id,
+                    protocol="acp",
+                    merchant=mandate.merchant or "checkout",
+                    mandate_id=mandate.mandate_id,
+                    mandate_hash=mandate.mandate_hash(),
+                    actual_amount_micros=mandate.max_amount_micros,
+                )
+            except InvalidReservationStateError as exc:
+                if "settled" not in str(exc).lower():
+                    raise
 
         return {
             "agent_id": agent_id,

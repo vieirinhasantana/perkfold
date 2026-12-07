@@ -204,24 +204,38 @@ class PostgresPerkfoldLedger:
         lock_key = f"ledger:{agent_id}:{currency}:{day_utc}"
         pg_execute(self._conn, "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
 
-    def _expire_stale(self, now_dt: datetime) -> None:
+    def _expire_stale(self, now_dt: datetime) -> int:
         now_us = int(now_dt.timestamp() * 1_000_000)
-        pg_execute(
-            self._conn,
-            """
-            UPDATE reservations
-            SET status = %s, updated_at = %s
-            WHERE status = %s
-              AND expires_at_epoch_us IS NOT NULL
-              AND expires_at_epoch_us <= %s
-            """,
-            (
-                ReservationStatus.EXPIRED.value,
-                now_dt.isoformat(),
-                ReservationStatus.PENDING.value,
-                now_us,
-            ),
-        )
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE reservations
+                SET status = %s, updated_at = %s
+                WHERE status = %s
+                  AND expires_at_epoch_us IS NOT NULL
+                  AND expires_at_epoch_us <= %s
+                """,
+                (
+                    ReservationStatus.EXPIRED.value,
+                    now_dt.isoformat(),
+                    ReservationStatus.PENDING.value,
+                    now_us,
+                ),
+            )
+            return int(cur.rowcount or 0)
+
+    def expire_stale_reservations(self, *, now: datetime | None = None) -> int:
+        """Mark expired pending reservations as EXPIRED and return the count updated."""
+        now_dt = _utc_now(now)
+        with self._borrow_conn():
+            self._begin()
+            try:
+                count = self._expire_stale(now_dt)
+                self._commit()
+                return count
+            except Exception:
+                self._rollback()
+                raise
 
     def _committed_micros_for_day(
         self, agent_id: str, currency: str, day_utc: str

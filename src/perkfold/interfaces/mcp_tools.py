@@ -3,18 +3,42 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Any
 
 from core_mcp import DualTransportMCPServer
 
 from perkfold.application.service import PerkfoldService
+from perkfold.domain.entities import PolicyDecision
+from perkfold.domain.ports import ApprovalNotifier
+
+logger = logging.getLogger(__name__)
+
+
+async def _notify_if_pending(
+    notifier: ApprovalNotifier | None,
+    rec: Any,
+    webhook_url: str | None,
+) -> None:
+    if (
+        notifier is not None
+        and rec.status == PolicyDecision.PENDING_HUMAN.value
+        and webhook_url
+    ):
+        try:
+            await notifier.notify_pending_approval(rec, target_url=webhook_url)
+        except Exception as exc:
+            logger.warning("Pending approval notification failed for %s: %s", rec.id, exc)
 
 
 def register_mcp_tools(
     mcp: DualTransportMCPServer,
     service: PerkfoldService,
     resolve_agent_id: Callable[[], str],
+    *,
+    approval_notifier: ApprovalNotifier | None = None,
+    default_approval_webhook_url: str | None = None,
 ) -> None:
     """Register all Perkfold spend-control, AP2, x402, and MPP MCP tools."""
 
@@ -48,6 +72,48 @@ def register_mcp_tools(
         return decision.model_dump(mode="json")
 
     @mcp.tool()
+    async def perkfold_issue_intent_mandate(
+        max_amount: str,
+        currency: str,
+        allowed_domains: list[str] | None = None,
+        expires_in_seconds: int = 3600,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Issue a signed AP2 INTENT mandate for downstream cart/payment chaining."""
+        agent_id = resolve_agent_id()
+        return await asyncio.to_thread(
+            service.issue_intent_mandate,
+            agent_id,
+            max_amount=max_amount,
+            currency=currency,
+            allowed_domains=allowed_domains,
+            expires_in_seconds=expires_in_seconds,
+            task_id=task_id,
+        )
+
+    @mcp.tool()
+    async def perkfold_issue_cart_mandate(
+        merchant: str,
+        domain: str,
+        amount: str,
+        currency: str,
+        parent_intent_jwt: str,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Issue a signed AP2 CART mandate chained to an INTENT mandate."""
+        agent_id = resolve_agent_id()
+        return await asyncio.to_thread(
+            service.issue_cart_mandate,
+            agent_id,
+            merchant=merchant,
+            domain=domain,
+            amount=amount,
+            currency=currency,
+            parent_intent_jwt=parent_intent_jwt,
+            task_id=task_id,
+        )
+
+    @mcp.tool()
     async def perkfold_request_approval(
         merchant: str,
         domain: str,
@@ -57,9 +123,12 @@ def register_mcp_tools(
         category: str = "",
         task_id: str | None = None,
         trust_attestation: str | None = None,
+        parent_mandate_jwt: str | None = None,
+        webhook_url: str | None = None,
     ) -> dict[str, Any]:
         """Reserve funds immediately against daily_hard_cap and request approval / AP2 mandate."""
         agent_id = resolve_agent_id()
+        target_hook = webhook_url or default_approval_webhook_url
         rec = await asyncio.to_thread(
             service.request_approval,
             agent_id,
@@ -71,7 +140,10 @@ def register_mcp_tools(
             category=category,
             task_id=task_id,
             trust_attestation=trust_attestation,
+            webhook_url=target_hook,
+            parent_mandate_jwt=parent_mandate_jwt,
         )
+        await _notify_if_pending(approval_notifier, rec, target_hook)
         return {
             "approval_id": rec.id,
             "status": rec.status,
@@ -100,6 +172,7 @@ def register_mcp_tools(
         url: str,
         idempotency_key: str,
         method: str = "GET",
+        body: dict[str, Any] | None = None,
         domain: str | None = None,
         category: str = "",
         task_id: str | None = None,
@@ -111,6 +184,7 @@ def register_mcp_tools(
             url=url,
             idempotency_key=idempotency_key,
             method=method,
+            body=body,
             domain=domain,
             category=category,
             task_id=task_id,
@@ -138,6 +212,12 @@ def register_mcp_tools(
             idempotency_key=idempotency_key,
             task_id=task_id,
         )
+        return sess.model_dump(mode="json")
+
+    @mcp.tool()
+    async def perkfold_charge_mpp_session(session_id: str, amount: str) -> dict[str, Any]:
+        """Charge an incremental amount against an open MPP session."""
+        sess = await asyncio.to_thread(service.charge_mpp_session, session_id, amount=amount)
         return sess.model_dump(mode="json")
 
     @mcp.tool()

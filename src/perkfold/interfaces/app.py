@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 from core_a2a import A2AServer
-from core_auth import Ed25519KeyPair, PublicKeyInput
+from core_auth import MLDSAKeyPair, PublicKeyInput
 from core_mcp import DualTransportMCPServer, create_dual_protocol_app, get_current_auth
 from core_x402 import PaymentSettler
 from fastapi import FastAPI
@@ -30,7 +30,7 @@ def create_app(
     db_path: str = ":memory:",
     database_url: str | None = None,
     policy: SpendPolicy | None = None,
-    signing_key: Ed25519KeyPair | None = None,
+    signing_key: MLDSAKeyPair | None = None,
     trust_public_key: PublicKeyInput | None = None,
     x402_settler: PaymentSettler | None = None,
     x402_transport: httpx.AsyncBaseTransport | None = None,
@@ -104,11 +104,11 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         else SpendPolicy(agent_id=settings.agent_id)
     )
 
-    signing_key: Ed25519KeyPair | None = None
+    signing_key: MLDSAKeyPair | None = None
     if settings.signing_key_path:
         key_file = Path(settings.signing_key_path)
         if key_file.is_file():
-            signing_key = Ed25519KeyPair.from_private_pem(key_file.read_text(encoding="utf-8"))
+            signing_key = MLDSAKeyPair.from_private_pem(key_file.read_text(encoding="utf-8"))
 
     trust_public_key: PublicKeyInput | None = None
     if settings.trust_public_key_path:

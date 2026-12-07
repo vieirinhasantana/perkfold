@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from core_ap2 import AP2MandatePayload, MandateType, sign_mandate, verify_mandate
-from core_auth import Ed25519KeyPair, sign_jwt
+from core_auth import MLDSAKeyPair, sign_jwt
 from core_ledger import InsufficientBudgetError, to_micros
 
 from perkfold.application.use_cases.budget import BudgetUseCases
@@ -26,7 +26,7 @@ class ApprovalUseCases:
         ledger: LedgerPort,
         store: PerkfoldRepository,
         budget: BudgetUseCases,
-        signing_key: Ed25519KeyPair,
+        signing_key: MLDSAKeyPair,
     ) -> None:
         self._ledger = ledger
         self._store = store

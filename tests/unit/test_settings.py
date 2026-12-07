@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core_auth import Ed25519KeyPair
+from core_auth import MLDSAKeyPair
 
 from perkfold import PerkfoldSettings, create_app_from_env
 
@@ -41,7 +41,7 @@ def test_perkfold_settings_dotenv_and_os_override(tmp_path: Path) -> None:
 
 
 def test_create_app_from_env_wires_policy_keys_and_gateway(tmp_path: Path) -> None:
-    keypair = Ed25519KeyPair.generate()
+    keypair = MLDSAKeyPair.generate()
     sign_pem = tmp_path / "signing.pem"
     pub_pem = tmp_path / "trust.pub.pem"
     sign_pem.write_text(keypair.private_pem(), encoding="utf-8")

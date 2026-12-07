@@ -1,7 +1,7 @@
 # AGENTS.md — `perkfold` Guide for Coding Agents
 
 ## 1. Purpose & Core Consumption
-`perkfold` is the standalone Open Source spend-control, AP2 mandate, x402, and MPP authorization server (`agent-suite-perkfold`). It consumes `agent-suite-oss>=0.1.0` directly from PyPI (`core_auth`, `core_ap2`, `core_ledger`, `core_a2a`, `core_mcp`, `core_x402`).
+`perkfold` is the standalone Open Source spend-control, AP2 mandate, x402, and MPP authorization server (`agent-suite-perkfold`). It consumes `agent-suite-oss>=0.2.0` directly from PyPI (`core_auth`, `core_ap2`, `core_ledger`, `core_a2a`, `core_mcp`, `core_x402`).
 
 ## 2. Clean Architecture Folder Map (`src/perkfold/`)
 Dependencies point strictly **inward**: `interfaces -> application / infrastructure -> domain`.
@@ -37,7 +37,7 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
 - **New MCP tool, A2A skill, or REST endpoint:** add to `interfaces/mcp_tools.py`, `interfaces/a2a_skills.py`, or `interfaces/http_routes.py`.
 
 ## 4. Non-Negotiable Rules
-1. Keep `agent-suite-oss>=0.1.0` pointed at PyPI in `pyproject.toml` (never add local path dependencies to sibling repos, and never import `huntline` or `classloom`).
+1. Keep `agent-suite-oss>=0.2.0` pointed at PyPI in `pyproject.toml` (never add local path dependencies to sibling repos, and never import `huntline` or `classloom`).
 2. Never put monetary authorization logic inside LLM prompts — `PolicyEngine` must remain deterministic Python.
 3. Preserve URL validation (`http`/`https` only) in `X402PaymentUseCase.pay_x402` and decimal coercion (`Decimal(str(v))`) in `PolicyLimits`.
 4. `tests/unit/test_architecture.py` enforces layer import direction; Ruff enforces `E, W, F, I, N, UP, B, SIM, C90` (`max-complexity = 12`).

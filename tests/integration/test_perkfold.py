@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from core_auth import Ed25519KeyPair, TrustAttestationPayload, sign_attestation
+from core_auth import MLDSAKeyPair, TrustAttestationPayload, sign_attestation
 from core_ledger import SQLiteLedger, to_micros
 from core_x402 import (
     InMemoryFacilitator,
@@ -48,7 +48,7 @@ kill_switch: false
 
 def test_policy_yaml_parsing_and_trust_badge_boost() -> None:
     policy = load_policy_yaml(SAMPLE_POLICY_YAML)
-    trust_keys = Ed25519KeyPair.generate()
+    trust_keys = MLDSAKeyPair.generate()
     ledger = SQLiteLedger(":memory:")
     store = PerkfoldStore(":memory:")
     service = PerkfoldService(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from core_auth import Ed25519KeyPair, PublicKeyInput
+from core_auth import MLDSAKeyPair, PublicKeyInput
 
 from perkfold.application.use_cases.approvals import ApprovalUseCases
 from perkfold.application.use_cases.budget import BudgetUseCases
@@ -29,7 +29,7 @@ class PerkfoldService:
         ledger: LedgerPort,
         store: PerkfoldRepository,
         default_policy: SpendPolicy | None = None,
-        signing_key: Ed25519KeyPair | None = None,
+        signing_key: MLDSAKeyPair | None = None,
         trust_public_key: PublicKeyInput | None = None,
         x402_gateway: X402PaymentGateway | None = None,
         default_org_id: str = "local",
@@ -37,7 +37,7 @@ class PerkfoldService:
         self.ledger = ledger
         self.store = store
         self.default_policy = default_policy or SpendPolicy()
-        self.signing_key = signing_key or Ed25519KeyPair.generate()
+        self.signing_key = signing_key or MLDSAKeyPair.generate()
         self.trust_public_key = trust_public_key
         self._budget = BudgetUseCases(
             ledger=ledger,

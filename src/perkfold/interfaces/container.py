@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import httpx
-from core_auth import Ed25519KeyPair, PublicKeyInput
+from core_auth import MLDSAKeyPair, PublicKeyInput
 from core_x402 import InMemoryFacilitator, PaymentSettler
 
 from perkfold.application.service import PerkfoldService
@@ -33,7 +33,7 @@ def build_container(
     db_path: str = ":memory:",
     database_url: str | None = None,
     policy: SpendPolicy | None = None,
-    signing_key: Ed25519KeyPair | None = None,
+    signing_key: MLDSAKeyPair | None = None,
     trust_public_key: PublicKeyInput | None = None,
     x402_settler: PaymentSettler | None = None,
     x402_transport: httpx.AsyncBaseTransport | None = None,

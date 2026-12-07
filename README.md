@@ -16,11 +16,11 @@ LLMs can be prompt-injected into paying for things. Perkfold moves every financi
 
 - **Deterministic policy engine** (`policy.yaml`): `kill_switch`, `allowed_domains`, `blocked_categories`, `per_transaction_auto`, `daily_hard_cap`, `require_human_above`.
 - **Atomic budget ledger** in integer micro-units (`1e-6`) with reservations, settlements, idempotency keys and CSV export.
-- **AP2 mandates** signed with Ed25519, plus scoped single-use payment credentials (ACP payload).
+- **AP2 mandates** signed with post-quantum ML-DSA-65 (FIPS 204), plus scoped single-use payment credentials (ACP payload).
 - **x402** HTTP 402 payments authorized by policy before any money moves.
 - **MPP sessions**: pre-authorized streaming micropayments.
 - **Human-in-the-loop** approvals for spend above the automatic threshold.
-- **Optional trust badge** (Ed25519) that can raise the automatic limit.
+- **Optional trust badge** (ML-DSA-65) that can raise the automatic limit.
 - **Dual protocol**: MCP (stdio / Streamable HTTP at `/mcp`) and A2A (`/.well-known/agent-card.json`, `/a2a/tasks`).
 - **SQLite by default, PostgreSQL by configuration** — no code changes.
 
@@ -72,7 +72,7 @@ Copy `.env.example` to `.env`. OS environment variables override `.env`.
 | `PERKFOLD_DB_PATH` | `./perkfold.db` | SQLite file |
 | `DATABASE_URL` / `PERKFOLD_DATABASE_URL` | – | PostgreSQL DSN (takes precedence over SQLite) |
 | `PERKFOLD_POLICY_PATH` | `./policy.yaml` | Policy file, loaded if it exists |
-| `PERKFOLD_SIGNING_KEY_PATH` | – | Ed25519 private key (PEM) for mandates |
+| `PERKFOLD_SIGNING_KEY_PATH` | – | ML-DSA-65 private key (PEM) for mandates |
 | `PERKFOLD_TRUST_PUBLIC_KEY_PATH` | – | Public key (PEM) to verify trust badges |
 | `X402_NETWORK` / `X402_ASSET` | `base-sepolia` / `USDC` | x402 defaults |
 

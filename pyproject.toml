@@ -9,7 +9,7 @@ description = "Open-source Perkfold MCP/A2A spend control, AP2 mandates, x402, a
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [
-  "agent-suite-oss>=0.3.0",
+  "agent-suite-oss>=0.3.1",
   "PyYAML>=6.0",
 ]
 

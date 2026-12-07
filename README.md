@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="Perkfold logo" width="240" />
+</p>
+
 # Perkfold
 
 [![CI](https://github.com/vieirinhasantana/perkfold/actions/workflows/ci.yml/badge.svg)](https://github.com/vieirinhasantana/perkfold/actions/workflows/ci.yml)

@@ -14,7 +14,7 @@ services:
       PERKFOLD_ENV: production
       PERKFOLD_HOST: 0.0.0.0
       PERKFOLD_PORT: 8001
-      PERKFOLD_BASE_URL: ${PERKFOLD_BASE_URL:-https://api.perkfold.dev}
+      PERKFOLD_BASE_URL: ${PERKFOLD_BASE_URL:-https://perkfold.dev}
       PERKFOLD_ISSUER: ${PERKFOLD_ISSUER:-https://perkfold.dev}
       PERKFOLD_WORKERS: ${PERKFOLD_WORKERS:-2}
       DATABASE_URL: postgresql://${POSTGRES_USER:-perkfold}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-perkfold}

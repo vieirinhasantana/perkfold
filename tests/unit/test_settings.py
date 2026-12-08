@@ -104,7 +104,7 @@ async def test_perkfold_official_domain_base_url_and_issuer(tmp_path: Path) -> N
             [
                 f"PERKFOLD_DB_PATH={tmp_path / 'domain.db'}",
                 f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
-                "PERKFOLD_BASE_URL=https://api.perkfold.dev",
+                "PERKFOLD_BASE_URL=https://perkfold.dev",
                 "PERKFOLD_ISSUER=https://perkfold.dev",
             ]
         ),
@@ -143,4 +143,4 @@ async def test_perkfold_official_domain_base_url_and_issuer(tmp_path: Path) -> N
         ) as client,
     ):
         card = (await client.get("/.well-known/agent-card.json")).json()
-        assert card["url"] == "https://api.perkfold.dev/a2a"
+        assert card["url"] == "https://perkfold.dev/a2a"

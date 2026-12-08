@@ -32,6 +32,82 @@ async def _notify_if_pending(
             logger.warning("Pending approval notification failed for %s: %s", rec.id, exc)
 
 
+def _register_stripe_tools(
+    mcp: DualTransportMCPServer,
+    service: PerkfoldService,
+    resolve_agent_id: Callable[[], str],
+) -> None:
+    @mcp.tool()
+    async def perkfold_pay_stripe(
+        amount: str,
+        currency: str,
+        merchant: str,
+        idempotency_key: str,
+        domain: str = "api.stripe.com",
+        payment_method: str | None = None,
+        customer: str | None = None,
+        confirm: bool = True,
+        description: str | None = None,
+        category: str = "",
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        """Authorize via PolicyEngine/AP2 and create a Stripe PaymentIntent."""
+        return await service.pay_stripe(
+            resolve_agent_id(),
+            amount=amount,
+            currency=currency,
+            merchant=merchant,
+            domain=domain,
+            idempotency_key=idempotency_key,
+            payment_method=payment_method,
+            customer=customer,
+            confirm=confirm,
+            description=description,
+            category=category,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+
+    @mcp.tool()
+    async def perkfold_issue_stripe_virtual_card(
+        amount: str,
+        currency: str,
+        merchant: str,
+        idempotency_key: str,
+        domain: str = "issuing.stripe.com",
+        cardholder_id: str | None = None,
+        spending_limit_interval: str = "all_time",
+        allowed_categories: list[str] | None = None,
+        category: str = "",
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        """Authorize via PolicyEngine/AP2 and issue a capped Stripe Issuing virtual card."""
+        return await service.issue_stripe_virtual_card(
+            resolve_agent_id(),
+            amount=amount,
+            currency=currency,
+            merchant=merchant,
+            domain=domain,
+            idempotency_key=idempotency_key,
+            cardholder_id=cardholder_id,
+            spending_limit_interval=spending_limit_interval,
+            allowed_categories=allowed_categories,
+            category=category,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+
+
 def register_mcp_tools(
     mcp: DualTransportMCPServer,
     service: PerkfoldService,
@@ -224,3 +300,5 @@ def register_mcp_tools(
     async def perkfold_close_mpp_session(session_id: str) -> dict[str, Any]:
         """Close an MPP session, settling actual spend and releasing unused budget."""
         return await asyncio.to_thread(service.close_mpp_session, session_id)
+
+    _register_stripe_tools(mcp, service, resolve_agent_id)

@@ -10,6 +10,7 @@ from core_auth import MLDSAKeyPair, PublicKeyInput, RevocationStore
 from perkfold.application.use_cases.approvals import ApprovalUseCases
 from perkfold.application.use_cases.budget import BudgetUseCases
 from perkfold.application.use_cases.mpp_sessions import MPPSessionUseCases
+from perkfold.application.use_cases.stripe_payments import StripePaymentUseCase
 from perkfold.application.use_cases.x402_payments import X402PaymentUseCase
 from perkfold.domain.entities import (
     ApprovalRecord,
@@ -17,7 +18,12 @@ from perkfold.domain.entities import (
     PolicyCheckResult,
     SpendPolicy,
 )
-from perkfold.domain.ports import LedgerPort, PerkfoldRepository, X402PaymentGateway
+from perkfold.domain.ports import (
+    LedgerPort,
+    PerkfoldRepository,
+    StripePaymentGateway,
+    X402PaymentGateway,
+)
 
 
 class PerkfoldService:
@@ -32,6 +38,8 @@ class PerkfoldService:
         signing_key: MLDSAKeyPair | None = None,
         trust_public_key: PublicKeyInput | None = None,
         x402_gateway: X402PaymentGateway | None = None,
+        stripe_gateway: StripePaymentGateway | None = None,
+        stripe_default_cardholder_id: str | None = None,
         default_org_id: str = "local",
         revocation_store: RevocationStore | None = None,
     ) -> None:
@@ -57,6 +65,15 @@ class PerkfoldService:
         self._mpp = MPPSessionUseCases(ledger=ledger, store=store, budget=self._budget)
         self._x402 = X402PaymentUseCase(
             ledger=ledger, budget=self._budget, gateway=x402_gateway
+        )
+        self._stripe = StripePaymentUseCase(
+            ledger=ledger,
+            store=store,
+            budget=self._budget,
+            signing_key=self.signing_key,
+            gateway=stripe_gateway,
+            revocation_store=revocation_store,
+            default_cardholder_id=stripe_default_cardholder_id,
         )
 
     def upsert_policy(self, policy: SpendPolicy) -> SpendPolicy:
@@ -249,6 +266,81 @@ class PerkfoldService:
 
     def close_mpp_session(self, session_id: str) -> dict[str, Any]:
         return self._mpp.close_mpp_session(session_id)
+
+    async def pay_stripe(
+        self,
+        agent_id: str,
+        *,
+        amount: Decimal | int | str,
+        currency: str,
+        merchant: str,
+        domain: str = "api.stripe.com",
+        idempotency_key: str,
+        payment_method: str | None = None,
+        customer: str | None = None,
+        confirm: bool = True,
+        description: str | None = None,
+        category: str = "",
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._stripe.pay_stripe(
+            agent_id,
+            amount=amount,
+            currency=currency,
+            merchant=merchant,
+            domain=domain,
+            idempotency_key=idempotency_key,
+            payment_method=payment_method,
+            customer=customer,
+            confirm=confirm,
+            description=description,
+            category=category,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+
+    async def issue_stripe_virtual_card(
+        self,
+        agent_id: str,
+        *,
+        amount: Decimal | int | str,
+        currency: str,
+        merchant: str,
+        domain: str = "issuing.stripe.com",
+        idempotency_key: str,
+        cardholder_id: str | None = None,
+        spending_limit_interval: str = "all_time",
+        allowed_categories: list[str] | None = None,
+        category: str = "",
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._stripe.issue_stripe_virtual_card(
+            agent_id,
+            amount=amount,
+            currency=currency,
+            merchant=merchant,
+            domain=domain,
+            idempotency_key=idempotency_key,
+            cardholder_id=cardholder_id,
+            spending_limit_interval=spending_limit_interval,
+            allowed_categories=allowed_categories,
+            category=category,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+
+    def reconcile_stripe_webhook(self, event: dict[str, Any]) -> dict[str, Any]:
+        return self._stripe.reconcile_webhook_event(event)
 
     def export_transactions_csv(self, agent_id: str | None = None) -> str:
         return self.ledger.export_transactions_csv(agent_id=agent_id)

@@ -34,7 +34,7 @@ from fastapi import FastAPI
 
 from perkfold._version import __version__
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import ApprovalNotifier
+from perkfold.domain.ports import ApprovalNotifier, StripePaymentGateway
 from perkfold.infrastructure.config import (
     PerkfoldSettings,
     ensure_parent_dir,
@@ -43,7 +43,7 @@ from perkfold.infrastructure.config import (
 from perkfold.infrastructure.persistence import is_postgres_dsn, normalize_sqlite_path
 from perkfold.interfaces.a2a_skills import register_a2a_skills
 from perkfold.interfaces.container import build_container
-from perkfold.interfaces.http_routes import build_oss_router
+from perkfold.interfaces.http_routes import build_oss_router, build_stripe_webhook_router
 from perkfold.interfaces.mcp_tools import register_mcp_tools
 
 
@@ -128,6 +128,13 @@ def create_app(
     a2a_webhook_dispatcher: WebhookDispatcher | None = None,
     approval_notifier: ApprovalNotifier | None = None,
     approval_webhook_url: str | None = None,
+    stripe_gateway: StripePaymentGateway | None = None,
+    stripe_secret_key: str | None = None,
+    stripe_api_base_url: str = "https://api.stripe.com",
+    stripe_api_version: str = "2024-06-20",
+    stripe_webhook_secret: str | None = None,
+    stripe_default_cardholder_id: str | None = None,
+    stripe_transport: httpx.AsyncBaseTransport | None = None,
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
 ) -> FastAPI:
@@ -148,6 +155,12 @@ def create_app(
         revocation_store=revocation_store,
         webhook_hmac_secret=webhook_hmac_secret,
         approval_notifier=approval_notifier,
+        stripe_gateway=stripe_gateway,
+        stripe_secret_key=stripe_secret_key,
+        stripe_api_base_url=stripe_api_base_url,
+        stripe_api_version=stripe_api_version,
+        stripe_default_cardholder_id=stripe_default_cardholder_id,
+        stripe_transport=stripe_transport,
         db_pool_min_size=db_pool_min_size,
         db_pool_max_size=db_pool_max_size,
     )
@@ -199,13 +212,16 @@ def create_app(
     oss_router = build_oss_router(
         container.service, revocation_store=container.revocation_store
     )
+    stripe_webhook_router = build_stripe_webhook_router(
+        container.service, webhook_secret=stripe_webhook_secret
+    )
     key_ring = KeyRing(active=signing_key) if signing_key is not None else None
     app = create_dual_protocol_app(
         title="Perkfold OSS",
         version=__version__,
         mcp_server=mcp,
         a2a_router=a2a.create_router(),
-        extra_routers=[oss_router],
+        extra_routers=[oss_router, stripe_webhook_router],
         oauth_metadata=oauth_metadata,
         key_ring=key_ring,
         readiness_checks={"database": container.check_readiness},
@@ -284,6 +300,11 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         oauth_metadata=oauth_metadata,
         webhook_hmac_secret=settings.webhook_hmac_secret,
         approval_webhook_url=settings.approval_webhook_url,
+        stripe_secret_key=settings.stripe_secret_key,
+        stripe_api_base_url=settings.stripe_api_base_url,
+        stripe_api_version=settings.stripe_api_version,
+        stripe_webhook_secret=settings.stripe_webhook_secret,
+        stripe_default_cardholder_id=settings.stripe_default_cardholder_id,
         db_pool_min_size=settings.db_pool_min_size,
         db_pool_max_size=settings.db_pool_max_size,
     )

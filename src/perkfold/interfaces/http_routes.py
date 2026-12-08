@@ -3,15 +3,121 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from core_auth import RevocationStore
-from fastapi import APIRouter, HTTPException
+from core_ledger import InsufficientBudgetError
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import SpendPolicy
-from perkfold.interfaces.schemas import ApprovalDecisionBody, KillSwitchBody, RevocationBody
+from perkfold.domain.ports import StripeGatewayError
+from perkfold.infrastructure.gateways.stripe_gateway import verify_stripe_webhook_signature
+from perkfold.interfaces.schemas import (
+    ApprovalDecisionBody,
+    KillSwitchBody,
+    RevocationBody,
+    StripePaymentBody,
+    StripeVirtualCardBody,
+)
+
+_STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
+    (PermissionError, 403),
+    (KeyError, 404),
+    (ValueError, 400),
+    (InsufficientBudgetError, 402),
+    (StripeGatewayError, 502),
+    (RuntimeError, 503),
+)
+
+
+async def _execute_stripe_endpoint(call: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    try:
+        return await call()
+    except Exception as exc:
+        for exc_type, status_code in _STRIPE_HTTP_STATUS_MAP:
+            if isinstance(exc, exc_type):
+                raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        raise
+
+
+def _register_stripe_routes(router: APIRouter, service: PerkfoldService) -> None:
+    @router.post("/stripe/payment-intents")
+    async def create_stripe_payment_intent(body: StripePaymentBody) -> dict[str, Any]:
+        return await _execute_stripe_endpoint(
+            lambda: service.pay_stripe(
+                body.agent_id,
+                amount=body.amount,
+                currency=body.currency,
+                merchant=body.merchant,
+                domain=body.domain,
+                idempotency_key=body.idempotency_key,
+                payment_method=body.payment_method,
+                customer=body.customer,
+                confirm=body.confirm,
+                description=body.description,
+                category=body.category,
+                task_id=body.task_id,
+                trust_attestation=body.trust_attestation,
+                approval_id=body.approval_id,
+                ap2_mandate_jwt=body.ap2_mandate_jwt,
+            )
+        )
+
+    @router.post("/stripe/virtual-cards")
+    async def create_stripe_virtual_card(body: StripeVirtualCardBody) -> dict[str, Any]:
+        return await _execute_stripe_endpoint(
+            lambda: service.issue_stripe_virtual_card(
+                body.agent_id,
+                amount=body.amount,
+                currency=body.currency,
+                merchant=body.merchant,
+                domain=body.domain,
+                idempotency_key=body.idempotency_key,
+                cardholder_id=body.cardholder_id,
+                spending_limit_interval=body.spending_limit_interval,
+                allowed_categories=body.allowed_categories or None,
+                category=body.category,
+                task_id=body.task_id,
+                trust_attestation=body.trust_attestation,
+                approval_id=body.approval_id,
+                ap2_mandate_jwt=body.ap2_mandate_jwt,
+            )
+        )
+
+
+def build_stripe_webhook_router(
+    service: PerkfoldService, *, webhook_secret: str | None
+) -> APIRouter:
+    """Build /webhooks/stripe endpoint verified strictly via Stripe-Signature HMAC."""
+    router = APIRouter(prefix="/webhooks", tags=["perkfold-webhooks"])
+
+    @router.post("/stripe")
+    async def stripe_webhook(request: Request) -> dict[str, Any]:
+        if not webhook_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="Stripe webhook secret is not configured",
+            )
+        raw_body = await request.body()
+        sig_header = request.headers.get("stripe-signature", "")
+        try:
+            verify_stripe_webhook_signature(
+                raw_body, sig_header, webhook_secret=webhook_secret
+            )
+            event = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not isinstance(event, dict):
+            raise HTTPException(
+                status_code=400, detail="Stripe webhook payload must be a JSON object"
+            )
+        return await asyncio.to_thread(service.reconcile_stripe_webhook, event)
+
+    return router
 
 
 def _register_revocation_routes(
@@ -91,5 +197,6 @@ def build_oss_router(
         csv_text = await asyncio.to_thread(service.export_transactions_csv, agent_id=agent_id)
         return PlainTextResponse(content=csv_text, media_type="text/csv")
 
+    _register_stripe_routes(router, service)
     _register_revocation_routes(router, revocation_store)
     return router

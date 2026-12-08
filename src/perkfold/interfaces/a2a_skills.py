@@ -80,6 +80,65 @@ def _register_payment_skills(a2a: A2AServer, service: PerkfoldService) -> None:
         )
 
 
+def _register_stripe_skills(a2a: A2AServer, service: PerkfoldService) -> None:
+    @a2a.skill(
+        id="pay-stripe",
+        name="Pay Stripe",
+        description="Authorize spend and create a Stripe PaymentIntent.",
+        require_idempotency=True,
+    )
+    async def pay_stripe_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        return await service.pay_stripe(
+            envelope.caller_agent_id,
+            amount=str(envelope.input["amount"]),
+            currency=str(envelope.input.get("currency", "USD")),
+            merchant=str(envelope.input["merchant"]),
+            domain=str(envelope.input.get("domain", "api.stripe.com")),
+            idempotency_key=str(envelope.idempotency_key),
+            payment_method=envelope.input.get("payment_method"),
+            customer=envelope.input.get("customer"),
+            confirm=bool(envelope.input.get("confirm", True)),
+            description=envelope.input.get("description"),
+            category=str(envelope.input.get("category", "")),
+            task_id=task.task_id,
+            trust_attestation=envelope.trust_attestation,
+            approval_id=envelope.input.get("approval_id"),
+            ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
+        )
+
+    @a2a.skill(
+        id="issue-stripe-virtual-card",
+        name="Issue Stripe Virtual Card",
+        description="Authorize spend and issue a capped Stripe Issuing virtual card.",
+        require_idempotency=True,
+    )
+    async def issue_stripe_virtual_card_skill(
+        envelope: TaskEnvelope, task: TaskRecord
+    ) -> dict[str, Any]:
+        raw_cats = envelope.input.get("allowed_categories")
+        allowed_categories = (
+            [str(cat) for cat in raw_cats] if isinstance(raw_cats, list) else None
+        )
+        return await service.issue_stripe_virtual_card(
+            envelope.caller_agent_id,
+            amount=str(envelope.input["amount"]),
+            currency=str(envelope.input.get("currency", "USD")),
+            merchant=str(envelope.input["merchant"]),
+            domain=str(envelope.input.get("domain", "issuing.stripe.com")),
+            idempotency_key=str(envelope.idempotency_key),
+            cardholder_id=envelope.input.get("cardholder_id"),
+            spending_limit_interval=str(
+                envelope.input.get("spending_limit_interval", "all_time")
+            ),
+            allowed_categories=allowed_categories,
+            category=str(envelope.input.get("category", "")),
+            task_id=task.task_id,
+            trust_attestation=envelope.trust_attestation,
+            approval_id=envelope.input.get("approval_id"),
+            ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
+        )
+
+
 def register_a2a_skills(
     a2a: A2AServer,
     service: PerkfoldService,
@@ -177,3 +236,4 @@ def register_a2a_skills(
         )
 
     _register_payment_skills(a2a, service)
+    _register_stripe_skills(a2a, service)

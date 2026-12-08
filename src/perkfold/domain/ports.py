@@ -140,3 +140,84 @@ class ApprovalNotifier(Protocol):
     async def notify_pending_approval(
         self, record: ApprovalRecord, *, target_url: str
     ) -> bool: ...
+
+
+class StripeGatewayError(RuntimeError):
+    """Raised when Stripe returns an API error or an HTTP transport failure occurs."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        stripe_code: str | None = None,
+        stripe_type: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.stripe_code = stripe_code
+        self.stripe_type = stripe_type
+        self.request_id = request_id
+
+
+@dataclass(slots=True)
+class StripePaymentIntentResult:
+    """Transport-agnostic Stripe PaymentIntent response returned by StripePaymentGateway."""
+
+    payment_intent_id: str
+    status: str
+    amount_minor: int
+    currency: str
+    client_secret: str | None = None
+    receipt_url: str | None = None
+    latest_charge_id: str | None = None
+    livemode: bool = False
+
+
+@dataclass(slots=True)
+class StripeVirtualCardResult:
+    """Transport-agnostic Stripe Issuing virtual card summary (excludes raw PAN/CVC)."""
+
+    card_id: str
+    status: str
+    brand: str
+    last4: str
+    exp_month: int
+    exp_year: int
+    currency: str
+    spending_limit_minor: int
+    spending_limit_interval: str
+    livemode: bool = False
+
+
+@runtime_checkable
+class StripePaymentGateway(Protocol):
+    """Outbound Stripe PaymentIntents and Issuing virtual-card gateway port."""
+
+    async def create_payment_intent(
+        self,
+        *,
+        amount_minor: int,
+        currency: str,
+        idempotency_key: str,
+        payment_method: str | None = None,
+        customer: str | None = None,
+        confirm: bool = True,
+        description: str | None = None,
+        metadata: dict[str, str] | None = None,
+    ) -> StripePaymentIntentResult: ...
+
+    async def create_virtual_card(
+        self,
+        *,
+        cardholder_id: str,
+        amount_minor: int,
+        currency: str,
+        idempotency_key: str,
+        spending_limit_interval: str = "all_time",
+        allowed_categories: list[str] | None = None,
+        metadata: dict[str, str] | None = None,
+    ) -> StripeVirtualCardResult: ...
+
+    async def aclose(self) -> None: ...

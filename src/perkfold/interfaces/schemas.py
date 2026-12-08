@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from decimal import Decimal
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def _coerce_decimal_amount(value: Any) -> Decimal:
+    if isinstance(value, bool):
+        raise TypeError("Boolean is not a valid monetary amount")
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
 
 
 class ApprovalDecisionBody(BaseModel):
@@ -24,3 +35,52 @@ class RevocationBody(BaseModel):
 
     item_id: str
     reason: str | None = None
+
+
+class StripePaymentBody(BaseModel):
+    """Payload for POST /oss/stripe/payment-intents."""
+
+    agent_id: str
+    amount: Decimal
+    currency: str = "USD"
+    merchant: str
+    domain: str = "api.stripe.com"
+    idempotency_key: str
+    payment_method: str | None = None
+    customer: str | None = None
+    confirm: bool = True
+    description: str | None = None
+    category: str = ""
+    task_id: str | None = None
+    trust_attestation: str | None = None
+    approval_id: str | None = None
+    ap2_mandate_jwt: str | None = None
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _normalize_amount(cls, value: Any) -> Decimal:
+        return _coerce_decimal_amount(value)
+
+
+class StripeVirtualCardBody(BaseModel):
+    """Payload for POST /oss/stripe/virtual-cards."""
+
+    agent_id: str
+    amount: Decimal
+    currency: str = "USD"
+    merchant: str
+    domain: str = "issuing.stripe.com"
+    idempotency_key: str
+    cardholder_id: str | None = None
+    spending_limit_interval: str = "all_time"
+    allowed_categories: list[str] = Field(default_factory=list)
+    category: str = ""
+    task_id: str | None = None
+    trust_attestation: str | None = None
+    approval_id: str | None = None
+    ap2_mandate_jwt: str | None = None
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _normalize_amount(cls, value: Any) -> Decimal:
+        return _coerce_decimal_amount(value)

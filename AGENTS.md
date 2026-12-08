@@ -14,12 +14,14 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
   - `use_cases/budget.py`: `BudgetUseCases` (policy CRUD, kill switch, budget summary, dry-run checks)
   - `use_cases/approvals.py`: `ApprovalUseCases` (reserve budget, human escalation, AP2 mandates, scoped JWT credentials)
   - `use_cases/mpp_sessions.py`: `MPPSessionUseCases` (open/charge/close streaming micropayment sessions)
+  - `use_cases/stripe_payments.py`: `StripePaymentUseCase` (policy/AP2 + atomic reserve + Stripe PaymentIntents/Issuing + webhook reconciliation)
   - `use_cases/x402_payments.py`: `X402PaymentUseCase` (policy + atomic reserve + settle/release around x402 calls)
-  - `service.py`: `PerkfoldService` public facade composing all 4 use-case classes
+  - `service.py`: `PerkfoldService` public facade composing all use-case classes
 - **`infrastructure/`** *(concrete adapters)*
   - `config/policy_loader.py`: `load_policy_yaml()` (PyYAML parsing)
   - `config/settings.py`: `PerkfoldSettings.from_env()` & zero-dependency `.env` loader
   - `persistence/`: `PerkfoldStore` (SQLite), `PostgresPerkfoldStore`, `PostgresPerkfoldLedger`, and plug-and-play DSN factories (`create_perkfold_store`, `create_perkfold_ledger`)
+  - `gateways/stripe_gateway.py`: `HttpxStripeGateway` implementing `StripePaymentGateway` and `verify_stripe_webhook_signature()`
   - `gateways/x402_gateway.py`: `HttpxX402Gateway` implementing `X402PaymentGateway` via `httpx` + `core_x402.X402Client`
 - **`interfaces/`** *(composition root + delivery)*
   - `container.py`: `build_container()` wiring `SQLiteLedger`, `PerkfoldStore`, `HttpxX402Gateway`, and `PerkfoldService`

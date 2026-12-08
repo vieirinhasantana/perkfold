@@ -13,8 +13,14 @@ from core_x402 import HTTPFacilitatorClient, InMemoryFacilitator, PaymentSettler
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import ApprovalNotifier, LedgerPort, PerkfoldRepository
+from perkfold.domain.ports import (
+    ApprovalNotifier,
+    LedgerPort,
+    PerkfoldRepository,
+    StripePaymentGateway,
+)
 from perkfold.infrastructure.gateways.approval_notifier import A2AApprovalNotifier
+from perkfold.infrastructure.gateways.stripe_gateway import HttpxStripeGateway
 from perkfold.infrastructure.gateways.x402_gateway import HttpxX402Gateway
 from perkfold.infrastructure.persistence.factory import (
     create_perkfold_ledger,
@@ -34,6 +40,7 @@ class PerkfoldContainer:
     gateway: HttpxX402Gateway
     approval_notifier: ApprovalNotifier
     service: PerkfoldService
+    stripe_gateway: StripePaymentGateway | None = None
 
     def check_readiness(self) -> bool:
         """Check backing database connectivity for /ready health probes."""
@@ -48,17 +55,13 @@ class PerkfoldContainer:
                 close_fn()
 
     async def aclose(self) -> None:
-        """Close async x402 facilitator clients, notifier, and persistence stores cleanly."""
-        aclose_settler = getattr(self.settler, "aclose", None)
-        if callable(aclose_settler):
-            res = aclose_settler()
-            if inspect.isawaitable(res):
-                await res
-        aclose_notifier = getattr(self.approval_notifier, "aclose", None)
-        if callable(aclose_notifier):
-            res = aclose_notifier()
-            if inspect.isawaitable(res):
-                await res
+        """Close async x402, Stripe, notifier clients, and persistence stores cleanly."""
+        for async_client in (self.settler, self.approval_notifier, self.stripe_gateway):
+            aclose_fn = getattr(async_client, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
         await asyncio.to_thread(self.close)
 
 
@@ -79,6 +82,12 @@ def build_container(
     revocation_store: RevocationStore | None = None,
     webhook_hmac_secret: str | None = None,
     approval_notifier: ApprovalNotifier | None = None,
+    stripe_gateway: StripePaymentGateway | None = None,
+    stripe_secret_key: str | None = None,
+    stripe_api_base_url: str = "https://api.stripe.com",
+    stripe_api_version: str = "2024-06-20",
+    stripe_default_cardholder_id: str | None = None,
+    stripe_transport: httpx.AsyncBaseTransport | None = None,
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
 ) -> PerkfoldContainer:
@@ -109,6 +118,14 @@ def build_container(
         default_network=x402_network,
         default_asset=x402_asset,
     )
+    resolved_stripe_gateway: StripePaymentGateway | None = stripe_gateway
+    if resolved_stripe_gateway is None and stripe_secret_key:
+        resolved_stripe_gateway = HttpxStripeGateway(
+            secret_key=stripe_secret_key,
+            api_base_url=stripe_api_base_url,
+            api_version=stripe_api_version,
+            transport=stripe_transport,
+        )
     service = PerkfoldService(
         ledger=ledger,
         store=store,
@@ -116,6 +133,8 @@ def build_container(
         signing_key=signing_key,
         trust_public_key=trust_public_key,
         x402_gateway=gateway,
+        stripe_gateway=resolved_stripe_gateway,
+        stripe_default_cardholder_id=stripe_default_cardholder_id,
         default_org_id=default_org_id,
         revocation_store=resolved_revocation,
     )
@@ -133,4 +152,5 @@ def build_container(
         gateway=gateway,
         approval_notifier=resolved_notifier,
         service=service,
+        stripe_gateway=resolved_stripe_gateway,
     )

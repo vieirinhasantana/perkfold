@@ -137,6 +137,11 @@ class PerkfoldSettings(BaseModel):
     x402_asset: str = "USDC"
     x402_facilitator_url: str | None = None
     x402_facilitator_api_key: str | None = None
+    stripe_secret_key: str | None = None
+    stripe_api_base_url: str = "https://api.stripe.com"
+    stripe_webhook_secret: str | None = None
+    stripe_default_cardholder_id: str | None = None
+    stripe_api_version: str = "2024-06-20"
     auth_require: bool = False
     auth_api_keys: list[str] = Field(default_factory=list)
     auth_jwt_public_key_path: str | None = None
@@ -189,6 +194,12 @@ class PerkfoldSettings(BaseModel):
                 "PERKFOLD_SIGNING_KEY_PATH is required in multi-worker production mode "
                 "so ML-DSA-65 mandates and JWKS stay consistent across workers."
             )
+        if self.stripe_secret_key and not self.stripe_api_base_url.strip().lower().startswith(
+            "https://"
+        ):
+            raise ValueError(
+                "Production mode requires an HTTPS stripe_api_base_url when Stripe is configured."
+            )
 
     @classmethod
     def from_env(
@@ -219,6 +230,22 @@ class PerkfoldSettings(BaseModel):
         for env_key, field_name in mapping.items():
             val = raw.get(env_key)
             if val is not None and val != "":
+                kwargs[field_name] = val
+
+        stripe_map = (
+            ("stripe_secret_key", "PERKFOLD_STRIPE_SECRET_KEY", "STRIPE_SECRET_KEY"),
+            ("stripe_api_base_url", "PERKFOLD_STRIPE_API_BASE_URL", "STRIPE_API_BASE_URL"),
+            ("stripe_webhook_secret", "PERKFOLD_STRIPE_WEBHOOK_SECRET", "STRIPE_WEBHOOK_SECRET"),
+            (
+                "stripe_default_cardholder_id",
+                "PERKFOLD_STRIPE_CARDHOLDER_ID",
+                "STRIPE_ISSUING_CARDHOLDER_ID",
+            ),
+            ("stripe_api_version", "PERKFOLD_STRIPE_API_VERSION", "STRIPE_API_VERSION"),
+        )
+        for field_name, specific_key, fallback_key in stripe_map:
+            val = _first_nonempty(raw, specific_key, fallback_key)
+            if val is not None:
                 kwargs[field_name] = val
 
         db_url = raw.get("PERKFOLD_DATABASE_URL") or raw.get("DATABASE_URL")

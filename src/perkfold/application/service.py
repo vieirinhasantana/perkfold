@@ -43,6 +43,7 @@ class PerkfoldService:
         stripe_default_cardholder_id: str | None = None,
         default_org_id: str = "local",
         revocation_store: RevocationStore | None = None,
+        issuer: str = "perkfold-oss",
     ) -> None:
         self.ledger = ledger
         self.store = store
@@ -62,6 +63,7 @@ class PerkfoldService:
             budget=self._budget,
             signing_key=self.signing_key,
             revocation_store=revocation_store,
+            issuer=issuer,
         )
         self._mpp = MPPSessionUseCases(ledger=ledger, store=store, budget=self._budget)
         self._x402 = X402PaymentUseCase(

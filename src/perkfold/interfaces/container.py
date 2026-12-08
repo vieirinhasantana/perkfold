@@ -88,6 +88,7 @@ def build_container(
     stripe_api_version: str = "2024-06-20",
     stripe_default_cardholder_id: str | None = None,
     stripe_transport: httpx.AsyncBaseTransport | None = None,
+    issuer: str = "perkfold-oss",
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
 ) -> PerkfoldContainer:
@@ -137,6 +138,7 @@ def build_container(
         stripe_default_cardholder_id=stripe_default_cardholder_id,
         default_org_id=default_org_id,
         revocation_store=resolved_revocation,
+        issuer=issuer,
     )
     resolved_notifier: ApprovalNotifier = approval_notifier or A2AApprovalNotifier(
         hmac_secret=webhook_hmac_secret,

@@ -39,7 +39,8 @@ async-postgres = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/vieirinhasantana/perkfold"
+Homepage = "https://perkfold.dev"
+Documentation = "https://perkfold.dev"
 Repository = "https://github.com/vieirinhasantana/perkfold"
 Issues = "https://github.com/vieirinhasantana/perkfold/issues"
 

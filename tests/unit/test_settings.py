@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core_auth import MLDSAKeyPair
+import httpx
+from core_auth import MLDSAKeyPair, verify_jwt
 
 from perkfold import PerkfoldSettings, create_app_from_env
 
@@ -91,3 +92,55 @@ def test_create_app_from_env_wires_policy_keys_and_gateway(tmp_path: Path) -> No
     assert db_path.parent.is_dir()
     app.state.ledger.close()
     app.state.store.close()
+
+
+async def test_perkfold_official_domain_base_url_and_issuer(tmp_path: Path) -> None:
+    keypair = MLDSAKeyPair.generate()
+    sign_pem = tmp_path / "signing.pem"
+    sign_pem.write_text(keypair.private_pem(), encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"PERKFOLD_DB_PATH={tmp_path / 'domain.db'}",
+                f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
+                "PERKFOLD_BASE_URL=https://api.perkfold.dev",
+                "PERKFOLD_ISSUER=https://perkfold.dev",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app_from_env(env_file)
+    assert app.state.settings.issuer == "https://perkfold.dev"
+
+    approval = app.state.service.request_approval(
+        "research-agent-01",
+        merchant="Stripe",
+        domain="api.stripe.com",
+        amount="10.00",
+        currency="USD",
+        idempotency_key="domain-iss-1",
+    )
+    assert approval.mandate_jwt is not None
+    mandate_claims = verify_jwt(
+        approval.mandate_jwt, keypair, expected_issuer="https://perkfold.dev"
+    )
+    assert mandate_claims["iss"] == "https://perkfold.dev"
+
+    cred = app.state.service.issue_credential(
+        "research-agent-01", idempotency_key="domain-cred-1", approval_id=approval.id
+    )
+    cred_claims = verify_jwt(
+        cred["credential_token"], keypair, expected_issuer="https://perkfold.dev"
+    )
+    assert cred_claims["iss"] == "https://perkfold.dev"
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        card = (await client.get("/.well-known/agent-card.json")).json()
+        assert card["url"] == "https://api.perkfold.dev/a2a"

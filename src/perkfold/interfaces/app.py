@@ -135,6 +135,7 @@ def create_app(
     stripe_webhook_secret: str | None = None,
     stripe_default_cardholder_id: str | None = None,
     stripe_transport: httpx.AsyncBaseTransport | None = None,
+    issuer: str = "perkfold-oss",
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
 ) -> FastAPI:
@@ -161,6 +162,7 @@ def create_app(
         stripe_api_version=stripe_api_version,
         stripe_default_cardholder_id=stripe_default_cardholder_id,
         stripe_transport=stripe_transport,
+        issuer=issuer,
         db_pool_min_size=db_pool_min_size,
         db_pool_max_size=db_pool_max_size,
     )
@@ -305,6 +307,7 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         stripe_api_version=settings.stripe_api_version,
         stripe_webhook_secret=settings.stripe_webhook_secret,
         stripe_default_cardholder_id=settings.stripe_default_cardholder_id,
+        issuer=settings.issuer,
         db_pool_min_size=settings.db_pool_min_size,
         db_pool_max_size=settings.db_pool_max_size,
     )

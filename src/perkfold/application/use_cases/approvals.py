@@ -34,15 +34,17 @@ class ApprovalUseCases:
         budget: BudgetUseCases,
         signing_key: MLDSAKeyPair,
         revocation_store: RevocationStore | None = None,
+        issuer: str = "perkfold-oss",
     ) -> None:
         self._ledger = ledger
         self._store = store
         self._budget = budget
         self._signing_key = signing_key
         self._revocation_store = revocation_store
+        self._issuer = issuer
 
     def _sign_and_store_mandate(self, payload: AP2MandatePayload) -> tuple[str, str, str]:
-        signed = sign_mandate(payload, self._signing_key, issuer="perkfold-oss")
+        signed = sign_mandate(payload, self._signing_key, issuer=self._issuer)
         self._store.save_mandate(
             mandate_id=payload.mandate_id,
             agent_id=payload.agent_id,
@@ -547,7 +549,7 @@ class ApprovalUseCases:
                 "expires_at": expires_at_dt.isoformat(),
             },
             self._signing_key,
-            issuer="perkfold-oss",
+            issuer=self._issuer,
             subject=agent_id,
             expires_in_seconds=ttl_seconds,
         )

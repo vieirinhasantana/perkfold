@@ -4,13 +4,14 @@
 
 # Perkfold
 
+[![Website](https://img.shields.io/badge/website-perkfold.dev-111111.svg)](https://perkfold.dev)
 [![CI](https://github.com/vieirinhasantana/perkfold/actions/workflows/ci.yml/badge.svg)](https://github.com/vieirinhasantana/perkfold/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-111111.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-111111.svg)](LICENSE)
 
 **Spend control for AI agents.** Perkfold is an open-source MCP + A2A server that decides, outside the LLM, whether an agent may spend money — and settles it safely.
 
-Built on [`agent-suite-oss`](https://pypi.org/project/agent-suite-oss/).
+Website: https://perkfold.dev · API: `https://api.perkfold.dev` · Built on [`agent-suite-oss`](https://agent-suite.dev).
 
 ## Why
 
@@ -74,7 +75,8 @@ Copy `.env.example` to `.env`. OS environment variables override `.env`.
 | `AGENT_SUITE_AGENT_ID` | `research-agent-01` | Default agent identity |
 | `AGENT_SUITE_ORG_ID` | `local-org` | Organization recorded with policies |
 | `PERKFOLD_HOST` / `PERKFOLD_PORT` | `127.0.0.1` / `8001` | HTTP bind address |
-| `PERKFOLD_BASE_URL` | derived | Public URL advertised in the Agent Card |
+| `PERKFOLD_BASE_URL` | derived | Public URL advertised in the Agent Card (`https://api.perkfold.dev` in prod) |
+| `PERKFOLD_ISSUER` | `perkfold-oss` | `iss` claim in AP2 mandates & ACP credentials (`https://perkfold.dev` in prod) |
 | `PERKFOLD_DB_PATH` | `./perkfold.db` | SQLite file |
 | `DATABASE_URL` / `PERKFOLD_DATABASE_URL` | – | PostgreSQL DSN (takes precedence over SQLite) |
 | `PERKFOLD_POLICY_PATH` | `./policy.yaml` | Policy file, loaded if it exists |
@@ -111,7 +113,7 @@ POSTGRES_PASSWORD=secret PERKFOLD_AUTH_API_KEYS=pk-prod-key \
   docker compose -f docker-compose.prod.yml up -d --build  # Production (PostgreSQL + auth + workers)
 ```
 
-Production guardrails (`PERKFOLD_ENV=production`) fail closed unless PostgreSQL `DATABASE_URL`, authentication (`PERKFOLD_REQUIRE_AUTH=true` + API keys or JWT public key), and `PERKFOLD_SIGNING_KEY_PATH` (when `PERKFOLD_WORKERS > 1`) are configured. Configure Kubernetes/load-balancer probes against `/health`, `/ready` (database connectivity check), and `/metrics` (Prometheus).
+Production guardrails (`PERKFOLD_ENV=production`) fail closed unless PostgreSQL `DATABASE_URL`, authentication (`PERKFOLD_REQUIRE_AUTH=true` + API keys or JWT public key), and `PERKFOLD_SIGNING_KEY_PATH` (when `PERKFOLD_WORKERS > 1`) are configured. Official production endpoints publish at `https://api.perkfold.dev/.well-known/agent-card.json`, `/.well-known/jwks.json`, and `POST /webhooks/stripe`; configure Kubernetes/load-balancer probes against `/health`, `/ready` (database connectivity check), and `/metrics` (Prometheus).
 
 ## Security & Anti-Bypass Isolation
 

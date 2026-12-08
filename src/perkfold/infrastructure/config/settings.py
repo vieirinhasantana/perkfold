@@ -133,6 +133,7 @@ class PerkfoldSettings(BaseModel):
     policy_path: str = "./policy.yaml"
     signing_key_path: str | None = None
     trust_public_key_path: str | None = None
+    issuer: str = "perkfold-oss"
     x402_network: str = "base-sepolia"
     x402_asset: str = "USDC"
     x402_facilitator_url: str | None = None
@@ -222,6 +223,7 @@ class PerkfoldSettings(BaseModel):
             "PERKFOLD_POLICY_PATH": "policy_path",
             "PERKFOLD_SIGNING_KEY_PATH": "signing_key_path",
             "PERKFOLD_TRUST_PUBLIC_KEY_PATH": "trust_public_key_path",
+            "PERKFOLD_ISSUER": "issuer",
             "X402_NETWORK": "x402_network",
             "X402_ASSET": "x402_asset",
             "X402_FACILITATOR_URL": "x402_facilitator_url",

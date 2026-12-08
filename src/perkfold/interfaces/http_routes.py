@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from core_auth import RevocationStore
-from core_ledger import InsufficientBudgetError
+from core_ledger import IdempotencyConflictError, InsufficientBudgetError
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
@@ -18,6 +18,7 @@ from perkfold.domain.ports import StripeGatewayError
 from perkfold.infrastructure.gateways.stripe_gateway import verify_stripe_webhook_signature
 from perkfold.interfaces.schemas import (
     ApprovalDecisionBody,
+    ApprovalRequestBody,
     KillSwitchBody,
     RevocationBody,
     StripePaymentBody,
@@ -25,6 +26,7 @@ from perkfold.interfaces.schemas import (
 )
 
 _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
+    (IdempotencyConflictError, 409),
     (PermissionError, 403),
     (KeyError, 404),
     (ValueError, 400),
@@ -144,6 +146,27 @@ def build_oss_router(
 ) -> APIRouter:
     """Build local OSS REST endpoints for approvals, kill switch, revocations, and CSV export."""
     router = APIRouter(prefix="/oss", tags=["perkfold-oss"])
+
+    @router.post("/approvals")
+    async def create_approval(body: ApprovalRequestBody) -> dict[str, Any]:
+        rec = await _execute_stripe_endpoint(
+            lambda: asyncio.to_thread(
+                lambda: service.request_approval(
+                    body.agent_id,
+                    merchant=body.merchant,
+                    domain=body.domain,
+                    amount=body.amount,
+                    currency=body.currency,
+                    idempotency_key=body.idempotency_key,
+                    category=body.category,
+                    task_id=body.task_id,
+                    trust_attestation=body.trust_attestation,
+                    webhook_url=body.webhook_url,
+                    parent_mandate_jwt=body.parent_mandate_jwt,
+                ).model_dump(mode="json")
+            )
+        )
+        return rec
 
     @router.post("/approvals/{approval_id}/decision")
     async def decide_approval(

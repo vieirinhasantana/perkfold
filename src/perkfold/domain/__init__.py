@@ -2,6 +2,8 @@
 
 from perkfold.domain.entities import (
     ApprovalRecord,
+    IdempotencyMismatchError,
+    IdempotencyRecord,
     MPPSessionRecord,
     OptionalTrustBadgeRule,
     PolicyCheckResult,
@@ -9,6 +11,7 @@ from perkfold.domain.entities import (
     PolicyLimits,
     PolicyRules,
     SpendPolicy,
+    compute_payload_hash,
 )
 from perkfold.domain.policy_engine import PolicyEngine, domain_matches
 from perkfold.domain.ports import (
@@ -23,6 +26,8 @@ from perkfold.domain.ports import (
 __all__ = [
     "ApprovalRecord",
     "DailySpendReader",
+    "IdempotencyMismatchError",
+    "IdempotencyRecord",
     "LedgerPort",
     "MPPSessionRecord",
     "OptionalTrustBadgeRule",
@@ -36,5 +41,6 @@ __all__ = [
     "X402AuthorizeCallback",
     "X402CallResult",
     "X402PaymentGateway",
+    "compute_payload_hash",
     "domain_matches",
 ]

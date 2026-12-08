@@ -2,13 +2,44 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
-from core_ledger import to_micros
+from core_ledger import IdempotencyConflictError, to_micros
 from pydantic import BaseModel, Field, field_validator
+
+
+class IdempotencyMismatchError(IdempotencyConflictError):
+    """Raised when an idempotency_key is reused with a different request payload."""
+
+    code: str = "IDEMPOTENCY_MISMATCH"
+
+
+def compute_payload_hash(
+    *,
+    merchant: str,
+    domain: str,
+    amount_micros: int,
+    currency: str,
+    protocol: str,
+) -> str:
+    """Compute canonical SHA-256 hex digest of an idempotent spend payload."""
+    canonical = json.dumps(
+        {
+            "amount_micros": amount_micros,
+            "currency": currency.upper(),
+            "domain": domain.strip().lower(),
+            "merchant": merchant.strip(),
+            "protocol": protocol.strip().lower(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _coerce_decimal(value: Any) -> Decimal:
@@ -73,6 +104,8 @@ class SpendPolicy(BaseModel):
     currency: str = "USD"
     limits: PolicyLimits = Field(default_factory=PolicyLimits)
     rules: PolicyRules = Field(default_factory=PolicyRules)
+    reservation_ttl_seconds: int = Field(default=900, ge=1)
+    credential_ttl_seconds: int = Field(default=300, ge=30, le=3600)
     kill_switch: bool = False
 
 
@@ -111,6 +144,8 @@ class ApprovalRecord(BaseModel):
     mandate_id: str | None = None
     mandate_jwt: str | None = None
     idempotency_key: str
+    payload_hash: str | None = None
+    expires_at: datetime | None = None
     task_id: str | None = None
     webhook_url: str | None = None
     reason: str
@@ -131,6 +166,18 @@ class MPPSessionRecord(BaseModel):
     status: str
     reservation_id: str
     idempotency_key: str
+    payload_hash: str | None = None
     task_id: str | None = None
     created_at: datetime
     closed_at: datetime | None = None
+
+
+class IdempotencyRecord(BaseModel):
+    """Persisted strict idempotency record keyed by (agent_id, idempotency_key)."""
+
+    agent_id: str
+    idempotency_key: str
+    protocol: str
+    payload_hash: str
+    response: dict[str, Any]
+    created_at: datetime

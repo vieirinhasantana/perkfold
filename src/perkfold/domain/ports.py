@@ -10,7 +10,12 @@ from typing import Any, Protocol, runtime_checkable
 from core_ledger import DailySpendSummary, Receipt, Reservation, Transaction
 from core_x402 import PaymentRequirement
 
-from perkfold.domain.entities import ApprovalRecord, MPPSessionRecord, SpendPolicy
+from perkfold.domain.entities import (
+    ApprovalRecord,
+    IdempotencyRecord,
+    MPPSessionRecord,
+    SpendPolicy,
+)
 
 
 @runtime_checkable
@@ -87,7 +92,9 @@ class PerkfoldRepository(Protocol):
         signed_jwt: str,
     ) -> None: ...
 
-    def get_approval_by_idempotency_key(self, idempotency_key: str) -> ApprovalRecord | None: ...
+    def get_approval_by_idempotency_key(
+        self, idempotency_key: str, *, agent_id: str | None = None
+    ) -> ApprovalRecord | None: ...
 
     def get_approval(self, approval_id: str) -> ApprovalRecord | None: ...
 
@@ -97,11 +104,21 @@ class PerkfoldRepository(Protocol):
         self, *, agent_id: str | None = None, status: str | None = None
     ) -> list[ApprovalRecord]: ...
 
-    def get_mpp_by_idempotency_key(self, idempotency_key: str) -> MPPSessionRecord | None: ...
+    def expire_stale_approvals(self, *, now: datetime | None = None) -> int: ...
+
+    def get_mpp_by_idempotency_key(
+        self, idempotency_key: str, *, agent_id: str | None = None
+    ) -> MPPSessionRecord | None: ...
 
     def get_mpp_session(self, session_id: str) -> MPPSessionRecord | None: ...
 
     def save_mpp_session(self, session: MPPSessionRecord) -> MPPSessionRecord: ...
+
+    def get_idempotency_record(
+        self, agent_id: str, idempotency_key: str
+    ) -> IdempotencyRecord | None: ...
+
+    def save_idempotency_record(self, record: IdempotencyRecord) -> IdempotencyRecord: ...
 
 
 @dataclass(slots=True)

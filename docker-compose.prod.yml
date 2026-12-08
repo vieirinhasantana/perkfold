@@ -25,6 +25,10 @@ services:
       PERKFOLD_MAX_BODY_BYTES: ${PERKFOLD_MAX_BODY_BYTES:-1048576}
       PERKFOLD_CORS_ORIGINS: ${PERKFOLD_CORS_ORIGINS:-}
       PERKFOLD_WEBHOOK_HMAC_SECRET: ${PERKFOLD_WEBHOOK_HMAC_SECRET:-}
+      PERKFOLD_STRIPE_SECRET_KEY: ${PERKFOLD_STRIPE_SECRET_KEY:-}
+      PERKFOLD_STRIPE_API_BASE_URL: ${PERKFOLD_STRIPE_API_BASE_URL:-https://api.stripe.com}
+      PERKFOLD_STRIPE_WEBHOOK_SECRET: ${PERKFOLD_STRIPE_WEBHOOK_SECRET:-}
+      PERKFOLD_STRIPE_CARDHOLDER_ID: ${PERKFOLD_STRIPE_CARDHOLDER_ID:-}
       AGENT_SUITE_LOG_JSON: "true"
     ports:
       - "${PERKFOLD_PORT:-8001}:8001"
@@ -36,6 +40,10 @@ services:
       - /tmp
     security_opt:
       - no-new-privileges:true
+    networks:
+      - agent_internal
+      - perkfold_db
+      - perkfold_egress
     healthcheck:
       test: ["CMD", "python", "-c", "import os, urllib.request; port = os.environ.get('PERKFOLD_PORT', '8001'); urllib.request.urlopen(f'http://127.0.0.1:{port}/ready', timeout=3)"]
       interval: 15s
@@ -52,12 +60,43 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-perkfold}
     volumes:
       - perkfold_pgdata:/var/lib/postgresql/data
+    networks:
+      - perkfold_db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perkfold} -d ${POSTGRES_DB:-perkfold}"]
       interval: 5s
       timeout: 5s
       retries: 5
     restart: unless-stopped
+
+  # Reference isolated agent runtime (cannot bypass MCP to reach Stripe/x402/Postgres)
+  agent:
+    image: ${AGENT_IMAGE:-python:3.12-slim}
+    profiles: ["agent"]
+    depends_on:
+      perkfold:
+        condition: service_healthy
+    env_file:
+      - path: .env.agent
+        required: false
+    environment:
+      PERKFOLD_URL: http://perkfold:8001
+      PERKFOLD_MCP_URL: http://perkfold:8001/mcp
+    networks:
+      - agent_internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  agent_internal:
+    internal: true
+  perkfold_db:
+    internal: true
+  perkfold_egress:
+    driver: bridge
 
 volumes:
   perkfold_data:

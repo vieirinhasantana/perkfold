@@ -12,7 +12,13 @@ from core_auth import MLDSAKeyPair, RevocationStore, sign_jwt
 from core_ledger import InsufficientBudgetError, InvalidReservationStateError, to_micros
 
 from perkfold.application.use_cases.budget import BudgetUseCases
-from perkfold.domain.entities import ApprovalRecord, PolicyDecision
+from perkfold.domain.entities import (
+    ApprovalRecord,
+    IdempotencyMismatchError,
+    IdempotencyRecord,
+    PolicyDecision,
+    compute_payload_hash,
+)
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import LedgerPort, PerkfoldRepository
 
@@ -177,6 +183,7 @@ class ApprovalUseCases:
         amount_micros: int,
         currency: str,
         idempotency_key: str,
+        payload_hash: str,
         task_id: str | None,
         webhook_url: str | None,
         reason: str,
@@ -193,6 +200,7 @@ class ApprovalUseCases:
                 currency=currency.upper(),
                 status=PolicyDecision.DENIED.value,
                 idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
                 task_id=task_id,
                 webhook_url=webhook_url,
                 reason=reason,
@@ -200,6 +208,24 @@ class ApprovalUseCases:
                 updated_at=now,
             )
         )
+
+    @staticmethod
+    def _match_existing_approval(
+        existing: ApprovalRecord, *, payload_hash: str, idempotency_key: str
+    ) -> ApprovalRecord:
+        existing_hash = existing.payload_hash or compute_payload_hash(
+            merchant=existing.merchant,
+            domain=existing.domain,
+            amount_micros=existing.amount_micros,
+            currency=existing.currency,
+            protocol="approval",
+        )
+        if existing_hash != payload_hash:
+            raise IdempotencyMismatchError(
+                f"IDEMPOTENCY_MISMATCH: idempotency_key {idempotency_key!r} "
+                "already used with a different payload"
+            )
+        return existing
 
     def _validate_parent_mandate(
         self,
@@ -242,14 +268,27 @@ class ApprovalUseCases:
         trust_attestation: str | None = None,
         webhook_url: str | None = None,
         parent_mandate_jwt: str | None = None,
+        now: datetime | None = None,
     ) -> ApprovalRecord:
-        existing = self._store.get_approval_by_idempotency_key(idempotency_key)
+        now_dt = now or datetime.now(UTC)
+        amount_micros = to_micros(amount)
+        payload_hash = compute_payload_hash(
+            merchant=merchant,
+            domain=domain,
+            amount_micros=amount_micros,
+            currency=currency,
+            protocol="approval",
+        )
+        self._store.expire_stale_approvals(now=now_dt)
+        existing = self._store.get_approval_by_idempotency_key(
+            idempotency_key, agent_id=agent_id
+        )
         if existing is not None:
-            return existing
+            return self._match_existing_approval(
+                existing, payload_hash=payload_hash, idempotency_key=idempotency_key
+            )
 
         policy = self._budget.get_policy(agent_id)
-        amount_micros = to_micros(amount)
-        now = datetime.now(UTC)
         approval_id = f"apr_{uuid.uuid4().hex[:12]}"
         parent_hash: str | None = None
         if parent_mandate_jwt is not None:
@@ -271,10 +310,11 @@ class ApprovalUseCases:
                     amount_micros=amount_micros,
                     currency=currency,
                     idempotency_key=idempotency_key,
+                    payload_hash=payload_hash,
                     task_id=task_id,
                     webhook_url=webhook_url,
                     reason=str(exc),
-                    now=now,
+                    now=now_dt,
                 )
 
         check = PolicyEngine.evaluate(
@@ -286,6 +326,7 @@ class ApprovalUseCases:
             category=category,
             trust_attestation=trust_attestation,
             trust_public_key=self._budget.trust_public_key,
+            now=now_dt,
         )
 
         if check.decision == PolicyDecision.DENIED:
@@ -298,23 +339,25 @@ class ApprovalUseCases:
                 amount_micros=amount_micros,
                 currency=currency,
                 idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
                 task_id=task_id,
                 webhook_url=webhook_url,
                 reason=check.reason,
-                now=now,
+                now=now_dt,
             )
 
+        expires_at = now_dt + timedelta(seconds=policy.reservation_ttl_seconds)
         try:
             reservation = self._ledger.reserve(
                 agent_id=agent_id,
                 amount_micros=amount_micros,
                 currency=currency.upper(),
-                idempotency_key=f"apr:{idempotency_key}",
+                idempotency_key=f"{agent_id}:apr:{idempotency_key}",
                 daily_hard_cap_micros=policy.limits.daily_hard_cap_micros(),
                 task_id=task_id,
                 merchant=merchant,
-                expires_at=now + timedelta(minutes=30),
-                now=now,
+                expires_at=expires_at,
+                now=now_dt,
             )
         except InsufficientBudgetError as exc:
             return self._save_denied_approval(
@@ -326,10 +369,11 @@ class ApprovalUseCases:
                 amount_micros=amount_micros,
                 currency=currency,
                 idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
                 task_id=task_id,
                 webhook_url=webhook_url,
                 reason=str(exc),
-                now=now,
+                now=now_dt,
             )
 
         mandate_id: str | None = None
@@ -359,16 +403,23 @@ class ApprovalUseCases:
                 mandate_id=mandate_id,
                 mandate_jwt=mandate_jwt,
                 idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
+                expires_at=expires_at,
                 task_id=task_id,
                 webhook_url=webhook_url,
                 reason=check.reason,
-                created_at=now,
-                updated_at=now,
+                created_at=now_dt,
+                updated_at=now_dt,
             )
         )
 
     def resolve_approval(
-        self, approval_id: str, *, approved: bool, reason: str | None = None
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        reason: str | None = None,
+        now: datetime | None = None,
     ) -> ApprovalRecord:
         record = self._store.get_approval(approval_id)
         if record is None:
@@ -376,16 +427,26 @@ class ApprovalUseCases:
         if record.status != PolicyDecision.PENDING_HUMAN.value:
             raise ValueError(f"Approval {approval_id!r} is already {record.status!r}")
 
+        now_dt = now or datetime.now(UTC)
+        if record.expires_at is not None and record.expires_at <= now_dt:
+            record.status = "expired"
+            record.reason = "Reservation TTL expired"
+            record.updated_at = now_dt
+            self._store.save_approval(record)
+            expire_fn = getattr(self._ledger, "expire_stale_reservations", None)
+            if callable(expire_fn):
+                expire_fn(now=now_dt)
+            raise ValueError(f"Approval {approval_id!r} has expired")
+
         policy = self._budget.get_policy(record.agent_id)
-        now = datetime.now(UTC)
         if not approved or policy.kill_switch:
             if record.reservation_id is not None:
-                self._ledger.release(record.reservation_id, now=now)
+                self._ledger.release(record.reservation_id, now=now_dt)
             record.status = PolicyDecision.DENIED.value
             record.reason = (
                 "Kill switch active" if policy.kill_switch else (reason or "Denied by human")
             )
-            record.updated_at = now
+            record.updated_at = now_dt
             return self._store.save_approval(record)
 
         mandate_id, mandate_jwt = self._issue_ap2_mandate(
@@ -400,7 +461,7 @@ class ApprovalUseCases:
         record.mandate_id = mandate_id
         record.mandate_jwt = mandate_jwt
         record.reason = reason or "Approved by human"
-        record.updated_at = now
+        record.updated_at = now_dt
         return self._store.save_approval(record)
 
     def _resolve_approved_mandate(
@@ -432,7 +493,8 @@ class ApprovalUseCases:
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
     ) -> dict[str, Any]:
-        if self._budget.get_policy(agent_id).kill_switch:
+        policy = self._budget.get_policy(agent_id)
+        if policy.kill_switch:
             raise PermissionError("Kill switch is active")
 
         mandate_token, resolved_approval = self._resolve_approved_mandate(
@@ -449,26 +511,52 @@ class ApprovalUseCases:
             mandate.mandate_id
         ):
             raise PermissionError("Mandate has been revoked")
+
+        target_merchant = mandate.merchant or "checkout"
+        target_domain = resolved_approval.domain if resolved_approval else target_merchant
+        payload_hash = compute_payload_hash(
+            merchant=target_merchant,
+            domain=target_domain,
+            amount_micros=mandate.max_amount_micros,
+            currency=mandate.currency,
+            protocol="acp",
+        )
+        scoped_key = f"acp:{idempotency_key}"
+        existing_rec = self._store.get_idempotency_record(agent_id, scoped_key)
+        if existing_rec is not None:
+            if existing_rec.payload_hash != payload_hash:
+                raise IdempotencyMismatchError(
+                    f"IDEMPOTENCY_MISMATCH: idempotency_key {idempotency_key!r} "
+                    "already used with a different payload"
+                )
+            return existing_rec.response
+
+        now_dt = datetime.now(UTC)
+        ttl_seconds = policy.credential_ttl_seconds
+        expires_at_dt = now_dt + timedelta(seconds=ttl_seconds)
+        jti = f"cred_{uuid.uuid4().hex[:12]}"
         credential_token = sign_jwt(
             {
-                "jti": f"cred_{uuid.uuid4().hex[:12]}",
+                "jti": jti,
+                "single_use": True,
                 "mandate_id": mandate.mandate_id,
                 "max_amount_micros": mandate.max_amount_micros,
                 "currency": mandate.currency,
                 "merchant": mandate.merchant,
                 "idempotency_key": idempotency_key,
+                "expires_at": expires_at_dt.isoformat(),
             },
             self._signing_key,
             issuer="perkfold-oss",
             subject=agent_id,
-            expires_in_seconds=900,
+            expires_in_seconds=ttl_seconds,
         )
         if resolved_approval and resolved_approval.reservation_id:
             try:
                 self._ledger.settle(
                     resolved_approval.reservation_id,
                     protocol="acp",
-                    merchant=mandate.merchant or "checkout",
+                    merchant=target_merchant,
                     mandate_id=mandate.mandate_id,
                     mandate_hash=mandate.mandate_hash(),
                     actual_amount_micros=mandate.max_amount_micros,
@@ -477,17 +565,36 @@ class ApprovalUseCases:
                 if "settled" not in str(exc).lower():
                     raise
 
-        return {
+        response = {
             "agent_id": agent_id,
             "mandate_id": mandate.mandate_id,
+            "jti": jti,
+            "single_use": True,
+            "ttl_seconds": ttl_seconds,
+            "expires_at": expires_at_dt.isoformat(),
             "max_amount_micros": mandate.max_amount_micros,
             "currency": mandate.currency,
             "credential_token": credential_token,
             "acp_payload": {
                 "protocol": "acp",
                 "token": credential_token,
+                "jti": jti,
+                "single_use": True,
+                "ttl_seconds": ttl_seconds,
+                "expires_at": expires_at_dt.isoformat(),
                 "max_amount_micros": mandate.max_amount_micros,
                 "currency": mandate.currency,
                 "merchant": mandate.merchant,
             },
         }
+        self._store.save_idempotency_record(
+            IdempotencyRecord(
+                agent_id=agent_id,
+                idempotency_key=scoped_key,
+                protocol="acp",
+                payload_hash=payload_hash,
+                response=response,
+                created_at=now_dt,
+            )
+        )
+        return response

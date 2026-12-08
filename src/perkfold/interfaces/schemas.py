@@ -37,6 +37,27 @@ class RevocationBody(BaseModel):
     reason: str | None = None
 
 
+class ApprovalRequestBody(BaseModel):
+    """Payload for POST /oss/approvals."""
+
+    agent_id: str
+    merchant: str
+    domain: str
+    amount: Decimal
+    currency: str = "USD"
+    idempotency_key: str
+    category: str = ""
+    task_id: str | None = None
+    trust_attestation: str | None = None
+    webhook_url: str | None = None
+    parent_mandate_jwt: str | None = None
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _normalize_amount(cls, value: Any) -> Decimal:
+        return _coerce_decimal_amount(value)
+
+
 class StripePaymentBody(BaseModel):
     """Payload for POST /oss/stripe/payment-intents."""
 

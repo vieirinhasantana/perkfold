@@ -52,6 +52,8 @@ limits:
 rules:
   allowed_domains: ["api.example.com", "stripe.com"]
   blocked_categories: ["gambling"]
+reservation_ttl_seconds: 900
+credential_ttl_seconds: 300
 kill_switch: false
 ```
 
@@ -110,6 +112,19 @@ POSTGRES_PASSWORD=secret PERKFOLD_AUTH_API_KEYS=pk-prod-key \
 ```
 
 Production guardrails (`PERKFOLD_ENV=production`) fail closed unless PostgreSQL `DATABASE_URL`, authentication (`PERKFOLD_REQUIRE_AUTH=true` + API keys or JWT public key), and `PERKFOLD_SIGNING_KEY_PATH` (when `PERKFOLD_WORKERS > 1`) are configured. Configure Kubernetes/load-balancer probes against `/health`, `/ready` (database connectivity check), and `/metrics` (Prometheus).
+
+## Security & Anti-Bypass Isolation
+
+- **Automatic reservation TTL (`reservation_ttl_seconds: 900`):** Every budget reservation stores `expires_at` and automatically transitions abandoned `pending_human` / `pending` holds to `expired` inside `perkfold_get_budget`, `perkfold_check_policy`, and `perkfold_request_approval` before computing committed daily spend.
+- **Strict idempotency (`payload_hash`):** Spend operations persist a canonical SHA-256 `payload_hash` (`merchant`, `domain`, `amount_micros`, `currency`, `protocol`) scoped by `(agent_id, idempotency_key)`. Exact retries return the stored result; reusing an `idempotency_key` with a different amount or destination raises `IDEMPOTENCY_MISMATCH` (`HTTP 409 Conflict`).
+- **Secret segregation & ephemeral credentials:** Keep gateway/wallet/signing secrets only in Perkfold's `.env` ([.env.example](.env.example)). Give the agent runtime only [.env.agent.example](.env.agent.example) (`PERKFOLD_URL` + scoped bearer token). `issue_credential` emits short-lived (`credential_ttl_seconds: 300`), `single_use: true` tokens; Stripe Issuing cards are tagged `perkfold_single_use=true` with exact caps.
+- **Egress allowlist (prevent MCP bypass via `curl`/subprocess):** [docker-compose.prod.yml](docker-compose.prod.yml) places the `agent` service on `agent_internal` (`internal: true` — zero external internet egress) and allows outbound gateway traffic (`perkfold_egress`) only from `perkfold`. On bare-metal hosts without Docker, enforce equivalent UID/cgroup egress rules allowing outbound traffic from the agent user only to Perkfold (`127.0.0.1:8001` or its cluster IP):
+
+```bash
+# Host iptables example: allow agent user (uid agent-runner) to reach only Perkfold, drop external gateways
+iptables -A OUTPUT -m owner --uid-owner agent-runner -d 127.0.0.1/32 -p tcp --dport 8001 -j ACCEPT
+iptables -A OUTPUT -m owner --uid-owner agent-runner -j DROP
+```
 
 ## Architecture
 

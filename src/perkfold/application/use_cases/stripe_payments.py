@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -13,7 +14,14 @@ from core_auth import MLDSAKeyPair, RevocationStore
 from core_ledger import InvalidReservationStateError, to_micros
 
 from perkfold.application.use_cases.budget import BudgetUseCases
-from perkfold.domain.entities import ApprovalRecord, PolicyDecision, SpendPolicy
+from perkfold.domain.entities import (
+    ApprovalRecord,
+    IdempotencyMismatchError,
+    IdempotencyRecord,
+    PolicyDecision,
+    SpendPolicy,
+    compute_payload_hash,
+)
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import (
     LedgerPort,
@@ -175,15 +183,18 @@ class StripePaymentUseCase:
                 release_on_error=False,
             )
 
+        now_dt = datetime.now(UTC)
         res = self._ledger.reserve(
             agent_id=policy.agent_id,
             amount_micros=amount_micros,
             currency=norm_currency,
-            idempotency_key=f"{idem_prefix}:{idempotency_key}",
+            idempotency_key=f"{policy.agent_id}:{idem_prefix}:{idempotency_key}",
             daily_hard_cap_micros=policy.limits.daily_hard_cap_micros(),
             task_id=task_id,
             merchant=merchant,
             mandate_hash=mandate_hash,
+            expires_at=now_dt + timedelta(seconds=policy.reservation_ttl_seconds),
+            now=now_dt,
         )
         return _StripeReservationContext(
             reservation_id=res.id,
@@ -211,6 +222,7 @@ class StripePaymentUseCase:
     ) -> _StripeReservationContext:
         norm_currency = currency.upper()
         amount_minor = micros_to_stripe_minor(amount_micros, norm_currency)
+        now_dt = datetime.now(UTC)
         check = PolicyEngine.evaluate(
             policy,
             self._ledger,
@@ -220,6 +232,7 @@ class StripePaymentUseCase:
             category=category,
             trust_attestation=trust_attestation,
             trust_public_key=self._budget.trust_public_key,
+            now=now_dt,
         )
         if check.decision != PolicyDecision.APPROVED:
             raise PermissionError(
@@ -229,10 +242,12 @@ class StripePaymentUseCase:
             agent_id=policy.agent_id,
             amount_micros=amount_micros,
             currency=norm_currency,
-            idempotency_key=f"{idem_prefix}:{idempotency_key}",
+            idempotency_key=f"{policy.agent_id}:{idem_prefix}:{idempotency_key}",
             daily_hard_cap_micros=policy.limits.daily_hard_cap_micros(),
             task_id=task_id,
             merchant=merchant,
+            expires_at=now_dt + timedelta(seconds=policy.reservation_ttl_seconds),
+            now=now_dt,
         )
         return _StripeReservationContext(
             reservation_id=res.id,
@@ -242,6 +257,77 @@ class StripePaymentUseCase:
             mandate_id=None,
             mandate_hash=None,
             release_on_error=True,
+        )
+
+    def _prepare_stripe_call(
+        self,
+        agent_id: str,
+        *,
+        amount: Decimal | int | str,
+        currency: str,
+        merchant: str,
+        domain: str,
+        category: str,
+        idempotency_key: str,
+        idem_prefix: str,
+        protocol: str,
+        task_id: str | None,
+        trust_attestation: str | None,
+        approval_id: str | None,
+        ap2_mandate_jwt: str | None,
+    ) -> tuple[_StripeReservationContext | None, dict[str, Any] | None, str]:
+        self._store.expire_stale_approvals()
+        amount_micros = to_micros(amount)
+        payload_hash = compute_payload_hash(
+            merchant=merchant,
+            domain=domain,
+            amount_micros=amount_micros,
+            currency=currency,
+            protocol=protocol,
+        )
+        scoped_key = f"{idem_prefix}:{idempotency_key}"
+        existing = self._store.get_idempotency_record(agent_id, scoped_key)
+        if existing is not None:
+            if existing.payload_hash != payload_hash:
+                raise IdempotencyMismatchError(
+                    f"IDEMPOTENCY_MISMATCH: idempotency_key {idempotency_key!r} "
+                    "already used with a different payload"
+                )
+            return None, existing.response, payload_hash
+        ctx = self._authorize_and_reserve(
+            agent_id,
+            amount=amount_micros,
+            currency=currency,
+            merchant=merchant,
+            domain=domain,
+            category=category,
+            idempotency_key=idempotency_key,
+            idem_prefix=idem_prefix,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+        return ctx, None, payload_hash
+
+    def _save_idempotency(
+        self,
+        *,
+        agent_id: str,
+        scoped_key: str,
+        protocol: str,
+        payload_hash: str,
+        response: dict[str, Any],
+    ) -> None:
+        self._store.save_idempotency_record(
+            IdempotencyRecord(
+                agent_id=agent_id,
+                idempotency_key=scoped_key,
+                protocol=protocol,
+                payload_hash=payload_hash,
+                response=response,
+                created_at=datetime.now(UTC),
+            )
         )
 
     def _authorize_and_reserve(
@@ -263,7 +349,7 @@ class StripePaymentUseCase:
         policy = self._budget.get_policy(agent_id)
         if policy.kill_switch:
             raise PermissionError("Kill switch is active")
-        amount_micros = to_micros(amount)
+        amount_micros = amount if isinstance(amount, int) else to_micros(amount)
         if approval_id is not None or ap2_mandate_jwt is not None:
             return self._authorize_with_mandate(
                 policy,
@@ -360,8 +446,8 @@ class StripePaymentUseCase:
     ) -> dict[str, Any]:
         """Authorize spend via PolicyEngine/AP2, charge Stripe PaymentIntent, and reconcile."""
         gateway = self._require_gateway()
-        ctx = await asyncio.to_thread(
-            self._authorize_and_reserve,
+        ctx, cached, payload_hash = await asyncio.to_thread(
+            self._prepare_stripe_call,
             agent_id,
             amount=amount,
             currency=currency,
@@ -370,11 +456,15 @@ class StripePaymentUseCase:
             category=category,
             idempotency_key=idempotency_key,
             idem_prefix="stripe:pi",
+            protocol="stripe_payment_intent",
             task_id=task_id,
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
         )
+        if cached is not None:
+            return cached
+        assert ctx is not None
         metadata = self._build_stripe_metadata(
             agent_id,
             ctx,
@@ -386,7 +476,7 @@ class StripePaymentUseCase:
             result = await gateway.create_payment_intent(
                 amount_minor=ctx.amount_minor,
                 currency=ctx.currency,
-                idempotency_key=f"perkfold:pi:{idempotency_key}",
+                idempotency_key=f"perkfold:{agent_id}:pi:{idempotency_key}",
                 payment_method=payment_method,
                 customer=customer,
                 confirm=confirm,
@@ -423,7 +513,7 @@ class StripePaymentUseCase:
         elif result.status == "canceled" and ctx.release_on_error:
             await asyncio.to_thread(self._ledger.release, ctx.reservation_id)
 
-        return {
+        response = {
             "agent_id": agent_id,
             "payment_intent_id": result.payment_intent_id,
             "status": result.status,
@@ -437,6 +527,15 @@ class StripePaymentUseCase:
             "client_secret": client_secret,
             "livemode": result.livemode,
         }
+        await asyncio.to_thread(
+            self._save_idempotency,
+            agent_id=agent_id,
+            scoped_key=f"stripe:pi:{idempotency_key}",
+            protocol="stripe_payment_intent",
+            payload_hash=payload_hash,
+            response=response,
+        )
+        return response
 
     async def issue_stripe_virtual_card(
         self,
@@ -464,8 +563,8 @@ class StripePaymentUseCase:
                 "cardholder_id is required (or configure PERKFOLD_STRIPE_CARDHOLDER_ID)"
             )
 
-        ctx = await asyncio.to_thread(
-            self._authorize_and_reserve,
+        ctx, cached, payload_hash = await asyncio.to_thread(
+            self._prepare_stripe_call,
             agent_id,
             amount=amount,
             currency=currency,
@@ -474,11 +573,15 @@ class StripePaymentUseCase:
             category=category,
             idempotency_key=idempotency_key,
             idem_prefix="stripe:card",
+            protocol="stripe_issuing",
             task_id=task_id,
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
         )
+        if cached is not None:
+            return cached
+        assert ctx is not None
         metadata = self._build_stripe_metadata(
             agent_id,
             ctx,
@@ -486,12 +589,13 @@ class StripePaymentUseCase:
             idempotency_key=idempotency_key,
             task_id=task_id,
         )
+        metadata["perkfold_single_use"] = "true"
         try:
             card = await gateway.create_virtual_card(
                 cardholder_id=resolved_cardholder,
                 amount_minor=ctx.amount_minor,
                 currency=ctx.currency,
-                idempotency_key=f"perkfold:card:{idempotency_key}",
+                idempotency_key=f"perkfold:{agent_id}:card:{idempotency_key}",
                 spending_limit_interval=spending_limit_interval,
                 allowed_categories=allowed_categories,
                 metadata=metadata,
@@ -501,7 +605,7 @@ class StripePaymentUseCase:
                 await asyncio.to_thread(self._ledger.release, ctx.reservation_id)
             raise
 
-        return {
+        response = {
             "agent_id": agent_id,
             "card_id": card.card_id,
             "status": card.status,
@@ -516,6 +620,15 @@ class StripePaymentUseCase:
             "reservation_id": ctx.reservation_id,
             "livemode": card.livemode,
         }
+        await asyncio.to_thread(
+            self._save_idempotency,
+            agent_id=agent_id,
+            scoped_key=f"stripe:card:{idempotency_key}",
+            protocol="stripe_issuing",
+            payload_hash=payload_hash,
+            response=response,
+        )
+        return response
 
     @staticmethod
     def _as_dict(value: Any) -> dict[str, Any]:

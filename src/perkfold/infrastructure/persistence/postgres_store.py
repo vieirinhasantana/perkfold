@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,13 +11,24 @@ from typing import Any
 
 from core_ledger.infrastructure.migrations import Migration, apply_postgres_migrations
 
-from perkfold.domain.entities import ApprovalRecord, MPPSessionRecord, SpendPolicy
+from perkfold.domain.entities import (
+    ApprovalRecord,
+    IdempotencyMismatchError,
+    IdempotencyRecord,
+    MPPSessionRecord,
+    SpendPolicy,
+)
 from perkfold.infrastructure.persistence.postgres_connection import (
     PostgresConnectionPool,
     pg_execute,
     pg_fetchall,
     pg_fetchone,
 )
+
+
+def _utc_iso(dt: datetime) -> str:
+    norm = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return norm.isoformat(timespec="microseconds")
 
 _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -54,12 +66,13 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         reservation_id TEXT,
         mandate_id TEXT,
         mandate_jwt TEXT,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         task_id TEXT,
         webhook_url TEXT,
         reason TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        UNIQUE(agent_id, idempotency_key)
     )
     """,
     """
@@ -73,10 +86,11 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         currency TEXT NOT NULL,
         status TEXT NOT NULL,
         reservation_id TEXT,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         task_id TEXT,
         created_at TEXT NOT NULL,
-        closed_at TEXT
+        closed_at TEXT,
+        UNIQUE(agent_id, idempotency_key)
     )
     """,
 )
@@ -103,6 +117,38 @@ _PG_STORE_MIGRATIONS: tuple[Migration, ...] = (
             """
             CREATE INDEX IF NOT EXISTS idx_mpp_sessions_agent_status
                 ON mpp_sessions (agent_id, status)
+            """,
+        ),
+    ),
+    Migration(
+        version=3,
+        name="ttl_and_strict_idempotency",
+        statements=(
+            "ALTER TABLE approvals ADD COLUMN payload_hash TEXT",
+            "ALTER TABLE approvals ADD COLUMN expires_at TEXT",
+            "ALTER TABLE mpp_sessions ADD COLUMN payload_hash TEXT",
+            """
+            CREATE TABLE IF NOT EXISTS idempotency_records (
+                agent_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (agent_id, idempotency_key)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_approvals_agent_idem
+                ON approvals (agent_id, idempotency_key)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_approvals_pending_expires
+                ON approvals (status, expires_at)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_mpp_agent_idem
+                ON mpp_sessions (agent_id, idempotency_key)
             """,
         ),
     ),
@@ -231,6 +277,8 @@ class PostgresPerkfoldStore:
             mandate_id=row["mandate_id"],
             mandate_jwt=row["mandate_jwt"],
             idempotency_key=row["idempotency_key"],
+            payload_hash=row["payload_hash"],
+            expires_at=datetime.fromisoformat(row["expires_at"]) if row["expires_at"] else None,
             task_id=row["task_id"],
             webhook_url=row["webhook_url"],
             reason=row["reason"],
@@ -238,13 +286,22 @@ class PostgresPerkfoldStore:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
-    def get_approval_by_idempotency_key(self, idempotency_key: str) -> ApprovalRecord | None:
+    def get_approval_by_idempotency_key(
+        self, idempotency_key: str, *, agent_id: str | None = None
+    ) -> ApprovalRecord | None:
         with self._borrow_conn() as conn:
-            row = pg_fetchone(
-                conn,
-                "SELECT * FROM approvals WHERE idempotency_key = %s",
-                (idempotency_key,),
-            )
+            if agent_id is not None:
+                row = pg_fetchone(
+                    conn,
+                    "SELECT * FROM approvals WHERE agent_id = %s AND idempotency_key = %s",
+                    (agent_id, idempotency_key),
+                )
+            else:
+                row = pg_fetchone(
+                    conn,
+                    "SELECT * FROM approvals WHERE idempotency_key = %s",
+                    (idempotency_key,),
+                )
             return self._row_to_approval(row) if row is not None else None
 
     def get_approval(self, approval_id: str) -> ApprovalRecord | None:
@@ -264,13 +321,17 @@ class PostgresPerkfoldStore:
                 INSERT INTO approvals (
                     id, agent_id, merchant, domain, category, amount_micros, currency,
                     status, reservation_id, mandate_id, mandate_jwt, idempotency_key,
-                    task_id, webhook_url, reason, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    payload_hash, expires_at, task_id, webhook_url, reason, created_at, updated_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     reservation_id = excluded.reservation_id,
                     mandate_id = excluded.mandate_id,
                     mandate_jwt = excluded.mandate_jwt,
+                    payload_hash = excluded.payload_hash,
+                    expires_at = excluded.expires_at,
                     reason = excluded.reason,
                     updated_at = excluded.updated_at
                 """,
@@ -287,14 +348,31 @@ class PostgresPerkfoldStore:
                     record.mandate_id,
                     record.mandate_jwt,
                     record.idempotency_key,
+                    record.payload_hash,
+                    _utc_iso(record.expires_at) if record.expires_at else None,
                     record.task_id,
                     record.webhook_url,
                     record.reason,
-                    record.created_at.isoformat(),
-                    record.updated_at.isoformat(),
+                    _utc_iso(record.created_at),
+                    _utc_iso(record.updated_at),
                 ),
             )
             return record.model_copy(deep=True)
+
+    def expire_stale_approvals(self, *, now: datetime | None = None) -> int:
+        now_iso = _utc_iso(now or datetime.now(UTC))
+        with self._borrow_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE approvals
+                SET status = %s, reason = %s, updated_at = %s
+                WHERE status = %s
+                  AND expires_at IS NOT NULL
+                  AND expires_at <= %s
+                """,
+                ("expired", "Reservation TTL expired", now_iso, "pending_human", now_iso),
+            )
+            return int(cur.rowcount or 0)
 
     def list_approvals(
         self, *, agent_id: str | None = None, status: str | None = None
@@ -326,18 +404,28 @@ class PostgresPerkfoldStore:
             status=row["status"],
             reservation_id=row["reservation_id"],
             idempotency_key=row["idempotency_key"],
+            payload_hash=row["payload_hash"],
             task_id=row["task_id"],
             created_at=datetime.fromisoformat(row["created_at"]),
             closed_at=datetime.fromisoformat(row["closed_at"]) if row["closed_at"] else None,
         )
 
-    def get_mpp_by_idempotency_key(self, idempotency_key: str) -> MPPSessionRecord | None:
+    def get_mpp_by_idempotency_key(
+        self, idempotency_key: str, *, agent_id: str | None = None
+    ) -> MPPSessionRecord | None:
         with self._borrow_conn() as conn:
-            row = pg_fetchone(
-                conn,
-                "SELECT * FROM mpp_sessions WHERE idempotency_key = %s",
-                (idempotency_key,),
-            )
+            if agent_id is not None:
+                row = pg_fetchone(
+                    conn,
+                    "SELECT * FROM mpp_sessions WHERE agent_id = %s AND idempotency_key = %s",
+                    (agent_id, idempotency_key),
+                )
+            else:
+                row = pg_fetchone(
+                    conn,
+                    "SELECT * FROM mpp_sessions WHERE idempotency_key = %s",
+                    (idempotency_key,),
+                )
             return self._row_to_mpp(row) if row is not None else None
 
     def get_mpp_session(self, session_id: str) -> MPPSessionRecord | None:
@@ -356,12 +444,13 @@ class PostgresPerkfoldStore:
                 """
                 INSERT INTO mpp_sessions (
                     id, agent_id, merchant, domain, max_amount_micros, spent_micros,
-                    currency, status, reservation_id, idempotency_key, task_id,
+                    currency, status, reservation_id, idempotency_key, payload_hash, task_id,
                     created_at, closed_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
                     spent_micros = excluded.spent_micros,
                     status = excluded.status,
+                    payload_hash = excluded.payload_hash,
                     closed_at = excluded.closed_at
                 """,
                 (
@@ -375,12 +464,68 @@ class PostgresPerkfoldStore:
                     session.status,
                     session.reservation_id,
                     session.idempotency_key,
+                    session.payload_hash,
                     session.task_id,
-                    session.created_at.isoformat(),
-                    session.closed_at.isoformat() if session.closed_at else None,
+                    _utc_iso(session.created_at),
+                    _utc_iso(session.closed_at) if session.closed_at else None,
                 ),
             )
             return session.model_copy(deep=True)
+
+    @staticmethod
+    def _row_to_idempotency(row: Any) -> IdempotencyRecord:
+        return IdempotencyRecord(
+            agent_id=row["agent_id"],
+            idempotency_key=row["idempotency_key"],
+            protocol=row["protocol"],
+            payload_hash=row["payload_hash"],
+            response=json.loads(row["response_json"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    def get_idempotency_record(
+        self, agent_id: str, idempotency_key: str
+    ) -> IdempotencyRecord | None:
+        with self._borrow_conn() as conn:
+            row = pg_fetchone(
+                conn,
+                "SELECT * FROM idempotency_records WHERE agent_id = %s AND idempotency_key = %s",
+                (agent_id, idempotency_key),
+            )
+            return self._row_to_idempotency(row) if row is not None else None
+
+    def save_idempotency_record(self, record: IdempotencyRecord) -> IdempotencyRecord:
+        with self._borrow_conn() as conn:
+            row = pg_fetchone(
+                conn,
+                "SELECT * FROM idempotency_records WHERE agent_id = %s AND idempotency_key = %s",
+                (record.agent_id, record.idempotency_key),
+            )
+            if row is not None:
+                existing = self._row_to_idempotency(row)
+                if existing.payload_hash != record.payload_hash:
+                    raise IdempotencyMismatchError(
+                        f"IDEMPOTENCY_MISMATCH: idempotency_key {record.idempotency_key!r} "
+                        "already used with a different payload"
+                    )
+                return existing
+            pg_execute(
+                conn,
+                """
+                INSERT INTO idempotency_records (
+                    agent_id, idempotency_key, protocol, payload_hash, response_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    record.agent_id,
+                    record.idempotency_key,
+                    record.protocol,
+                    record.payload_hash,
+                    json.dumps(record.response, sort_keys=True),
+                    _utc_iso(record.created_at),
+                ),
+            )
+            return record.model_copy(deep=True)
 
     def ping(self) -> bool:
         """Check PostgreSQL connection readiness with a lightweight SELECT 1 probe."""

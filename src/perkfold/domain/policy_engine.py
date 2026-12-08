@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from core_auth import AuthVerificationError, PublicKeyInput, verify_attestation
 
 from perkfold.domain.entities import (
@@ -111,6 +113,7 @@ class PolicyEngine:
         category: str = "",
         trust_attestation: str | None = None,
         trust_public_key: PublicKeyInput | None = None,
+        now: datetime | None = None,
     ) -> PolicyCheckResult:
         """Evaluate an intended spend against kill_switch, rules, daily cap, and auto limits."""
         cap = policy.limits.daily_hard_cap_micros()
@@ -118,7 +121,7 @@ class PolicyEngine:
             policy.limits.per_transaction_auto_micros(),
             policy.limits.require_human_above_micros(),
         )
-        spend = ledger.get_daily_spend(policy.agent_id, policy.currency)
+        spend = ledger.get_daily_spend(policy.agent_id, policy.currency, now=now)
         committed = spend.total_committed_micros
         remaining = max(0, cap - committed)
 

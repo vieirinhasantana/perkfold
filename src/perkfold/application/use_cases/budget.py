@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -50,15 +51,17 @@ class BudgetUseCases:
         self._store.upsert_agent_policy(updated, org_id=self._default_org_id)
         return updated
 
-    def get_budget(self, agent_id: str) -> dict[str, Any]:
+    def get_budget(self, agent_id: str, *, now: datetime | None = None) -> dict[str, Any]:
         policy = self.get_policy(agent_id)
-        spend = self._ledger.get_daily_spend(agent_id, policy.currency)
+        self._store.expire_stale_approvals(now=now)
+        spend = self._ledger.get_daily_spend(agent_id, policy.currency, now=now)
         cap = policy.limits.daily_hard_cap_micros()
         auto = policy.limits.per_transaction_auto_micros()
         return {
             "agent_id": agent_id,
             "currency": policy.currency,
             "kill_switch": policy.kill_switch,
+            "reservation_ttl_seconds": policy.reservation_ttl_seconds,
             "per_transaction_auto_micros": auto,
             "daily_hard_cap_micros": cap,
             "settled_micros": spend.settled_micros,
@@ -77,9 +80,11 @@ class BudgetUseCases:
         currency: str,
         category: str = "",
         trust_attestation: str | None = None,
+        now: datetime | None = None,
     ) -> PolicyCheckResult:
         del merchant
         policy = self.get_policy(agent_id)
+        self._store.expire_stale_approvals(now=now)
         amount_micros = to_micros(amount)
         return PolicyEngine.evaluate(
             policy,
@@ -90,4 +95,5 @@ class BudgetUseCases:
             category=category,
             trust_attestation=trust_attestation,
             trust_public_key=self.trust_public_key,
+            now=now,
         )

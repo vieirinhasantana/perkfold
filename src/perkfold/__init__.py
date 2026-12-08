@@ -4,6 +4,8 @@ from perkfold._version import __version__
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import (
     ApprovalRecord,
+    IdempotencyMismatchError,
+    IdempotencyRecord,
     MPPSessionRecord,
     OptionalTrustBadgeRule,
     PolicyCheckResult,
@@ -11,6 +13,7 @@ from perkfold.domain.entities import (
     PolicyLimits,
     PolicyRules,
     SpendPolicy,
+    compute_payload_hash,
 )
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import (
@@ -35,6 +38,8 @@ __all__ = [
     "__version__",
     "ApprovalRecord",
     "HttpxStripeGateway",
+    "IdempotencyMismatchError",
+    "IdempotencyRecord",
     "MPPSessionRecord",
     "OptionalTrustBadgeRule",
     "PerkfoldService",
@@ -52,6 +57,7 @@ __all__ = [
     "StripePaymentIntentResult",
     "StripeVirtualCardResult",
     "build_container",
+    "compute_payload_hash",
     "create_app",
     "create_app_from_env",
     "create_perkfold_ledger",

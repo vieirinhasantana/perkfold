@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -64,7 +65,7 @@ class PerkfoldService:
         )
         self._mpp = MPPSessionUseCases(ledger=ledger, store=store, budget=self._budget)
         self._x402 = X402PaymentUseCase(
-            ledger=ledger, budget=self._budget, gateway=x402_gateway
+            ledger=ledger, budget=self._budget, gateway=x402_gateway, store=store
         )
         self._stripe = StripePaymentUseCase(
             ledger=ledger,
@@ -85,8 +86,8 @@ class PerkfoldService:
     def set_kill_switch(self, agent_id: str, enabled: bool) -> SpendPolicy:
         return self._budget.set_kill_switch(agent_id, enabled)
 
-    def get_budget(self, agent_id: str) -> dict[str, Any]:
-        return self._budget.get_budget(agent_id)
+    def get_budget(self, agent_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+        return self._budget.get_budget(agent_id, now=now)
 
     def check_policy(
         self,
@@ -98,6 +99,7 @@ class PerkfoldService:
         currency: str,
         category: str = "",
         trust_attestation: str | None = None,
+        now: datetime | None = None,
     ) -> PolicyCheckResult:
         return self._budget.check_policy(
             agent_id,
@@ -107,6 +109,7 @@ class PerkfoldService:
             currency=currency,
             category=category,
             trust_attestation=trust_attestation,
+            now=now,
         )
 
     def issue_intent_mandate(
@@ -163,6 +166,7 @@ class PerkfoldService:
         trust_attestation: str | None = None,
         webhook_url: str | None = None,
         parent_mandate_jwt: str | None = None,
+        now: datetime | None = None,
     ) -> ApprovalRecord:
         return self._approvals.request_approval(
             agent_id,
@@ -176,25 +180,42 @@ class PerkfoldService:
             trust_attestation=trust_attestation,
             webhook_url=webhook_url,
             parent_mandate_jwt=parent_mandate_jwt,
+            now=now,
         )
 
     def list_approvals(
-        self, *, agent_id: str | None = None, status: str | None = None
+        self,
+        *,
+        agent_id: str | None = None,
+        status: str | None = None,
+        now: datetime | None = None,
     ) -> list[ApprovalRecord]:
+        self.store.expire_stale_approvals(now=now)
         return self.store.list_approvals(agent_id=agent_id, status=status)
 
-    def expire_pending_reservations(self) -> int:
+    def expire_pending_reservations(self, *, now: datetime | None = None) -> int:
+        self.store.expire_stale_approvals(now=now)
         expire_fn = getattr(self.ledger, "expire_stale_reservations", None) or getattr(
             self.ledger, "expire_reservations", None
         )
         if callable(expire_fn):
-            return int(expire_fn())
+            try:
+                return int(expire_fn(now=now))
+            except TypeError:
+                return int(expire_fn())
         return 0
 
     def resolve_approval(
-        self, approval_id: str, *, approved: bool, reason: str | None = None
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        reason: str | None = None,
+        now: datetime | None = None,
     ) -> ApprovalRecord:
-        return self._approvals.resolve_approval(approval_id, approved=approved, reason=reason)
+        return self._approvals.resolve_approval(
+            approval_id, approved=approved, reason=reason, now=now
+        )
 
     def issue_credential(
         self,

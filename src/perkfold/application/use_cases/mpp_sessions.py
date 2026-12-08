@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from core_ledger import InsufficientBudgetError, to_micros
 
 from perkfold.application.use_cases.budget import BudgetUseCases
-from perkfold.domain.entities import MPPSessionRecord, PolicyDecision
+from perkfold.domain.entities import (
+    IdempotencyMismatchError,
+    MPPSessionRecord,
+    PolicyDecision,
+    compute_payload_hash,
+)
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import LedgerPort, PerkfoldRepository
 
@@ -39,31 +44,57 @@ class MPPSessionUseCases:
         currency: str,
         idempotency_key: str,
         task_id: str | None = None,
+        now: datetime | None = None,
     ) -> MPPSessionRecord:
-        existing = self._store.get_mpp_by_idempotency_key(idempotency_key)
+        now_dt = now or datetime.now(UTC)
+        max_micros = to_micros(max_amount)
+        payload_hash = compute_payload_hash(
+            merchant=merchant,
+            domain=domain,
+            amount_micros=max_micros,
+            currency=currency,
+            protocol="mpp",
+        )
+        self._store.expire_stale_approvals(now=now_dt)
+        existing = self._store.get_mpp_by_idempotency_key(idempotency_key, agent_id=agent_id)
         if existing is not None:
+            existing_hash = existing.payload_hash or compute_payload_hash(
+                merchant=existing.merchant,
+                domain=existing.domain,
+                amount_micros=existing.max_amount_micros,
+                currency=existing.currency,
+                protocol="mpp",
+            )
+            if existing_hash != payload_hash:
+                raise IdempotencyMismatchError(
+                    f"IDEMPOTENCY_MISMATCH: idempotency_key {idempotency_key!r} "
+                    "already used with a different payload"
+                )
             return existing
 
         policy = self._budget.get_policy(agent_id)
-        max_micros = to_micros(max_amount)
         check = PolicyEngine.evaluate(
             policy,
             self._ledger,
             amount_micros=max_micros,
             currency=currency,
             domain=domain,
+            now=now_dt,
         )
         if check.decision == PolicyDecision.DENIED:
             raise PermissionError(check.reason)
 
+        expires_at = now_dt + timedelta(seconds=policy.reservation_ttl_seconds)
         reservation = self._ledger.reserve(
             agent_id=agent_id,
             amount_micros=max_micros,
             currency=currency.upper(),
-            idempotency_key=f"mpp:{idempotency_key}",
+            idempotency_key=f"{agent_id}:mpp:{idempotency_key}",
             daily_hard_cap_micros=policy.limits.daily_hard_cap_micros(),
             task_id=task_id,
             merchant=merchant,
+            expires_at=expires_at,
+            now=now_dt,
         )
         session = MPPSessionRecord(
             id=f"mpp_{uuid.uuid4().hex[:12]}",
@@ -76,8 +107,9 @@ class MPPSessionUseCases:
             status="open",
             reservation_id=reservation.id,
             idempotency_key=idempotency_key,
+            payload_hash=payload_hash,
             task_id=task_id,
-            created_at=datetime.now(UTC),
+            created_at=now_dt,
         )
         return self._store.save_mpp_session(session)
 

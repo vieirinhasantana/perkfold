@@ -59,6 +59,7 @@ dmypy.json
 .env
 .env.*
 !.env.example
+!.env.agent.example
 *.pem
 *.key
 

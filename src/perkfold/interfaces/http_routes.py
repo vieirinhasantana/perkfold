@@ -14,16 +14,14 @@ from fastapi.responses import PlainTextResponse
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import CryptoGatewayError, StripeGatewayError
+from perkfold.domain.ports import ConnectorExecutionError, CryptoGatewayError, StripeGatewayError
 from perkfold.infrastructure.gateways.stripe_gateway import verify_stripe_webhook_signature
 from perkfold.interfaces.schemas import (
     ApprovalDecisionBody,
     ApprovalRequestBody,
-    CryptoTransferBody,
     KillSwitchBody,
     RevocationBody,
-    StripePaymentBody,
-    StripeVirtualCardBody,
+    UniversalPaymentBody,
 )
 
 _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
@@ -34,6 +32,7 @@ _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
     (InsufficientBudgetError, 402),
     (StripeGatewayError, 502),
     (CryptoGatewayError, 502),
+    (ConnectorExecutionError, 502),
     (RuntimeError, 503),
 )
 
@@ -48,66 +47,25 @@ async def _execute_stripe_endpoint(call: Callable[[], Awaitable[dict[str, Any]]]
         raise
 
 
-def _register_stripe_routes(router: APIRouter, service: PerkfoldService) -> None:
-    @router.post("/stripe/payment-intents")
-    async def create_stripe_payment_intent(body: StripePaymentBody) -> dict[str, Any]:
+def _register_payment_rail_routes(router: APIRouter, service: PerkfoldService) -> None:
+    @router.get("/rails")
+    async def list_payment_rails() -> dict[str, list[dict[str, Any]]]:
+        return {"rails": await asyncio.to_thread(service.list_rails)}
+
+    @router.post("/payments")
+    async def create_universal_payment(body: UniversalPaymentBody) -> dict[str, Any]:
         return await _execute_stripe_endpoint(
-            lambda: service.pay_stripe(
+            lambda: service.pay(
                 body.agent_id,
+                rail=body.rail,
                 amount=body.amount,
                 currency=body.currency,
-                merchant=body.merchant,
+                recipient=body.recipient,
                 domain=body.domain,
                 idempotency_key=body.idempotency_key,
-                payment_method=body.payment_method,
-                customer=body.customer,
-                confirm=body.confirm,
+                category=body.category,
                 description=body.description,
-                category=body.category,
-                task_id=body.task_id,
-                trust_attestation=body.trust_attestation,
-                approval_id=body.approval_id,
-                ap2_mandate_jwt=body.ap2_mandate_jwt,
-            )
-        )
-
-    @router.post("/stripe/virtual-cards")
-    async def create_stripe_virtual_card(body: StripeVirtualCardBody) -> dict[str, Any]:
-        return await _execute_stripe_endpoint(
-            lambda: service.issue_stripe_virtual_card(
-                body.agent_id,
-                amount=body.amount,
-                currency=body.currency,
-                merchant=body.merchant,
-                domain=body.domain,
-                idempotency_key=body.idempotency_key,
-                cardholder_id=body.cardholder_id,
-                spending_limit_interval=body.spending_limit_interval,
-                allowed_categories=body.allowed_categories or None,
-                category=body.category,
-                task_id=body.task_id,
-                trust_attestation=body.trust_attestation,
-                approval_id=body.approval_id,
-                ap2_mandate_jwt=body.ap2_mandate_jwt,
-            )
-        )
-
-
-    @router.post("/crypto/transfers")
-    async def create_crypto_transfer(body: CryptoTransferBody) -> dict[str, Any]:
-        return await _execute_stripe_endpoint(
-            lambda: service.pay_crypto(
-                body.agent_id,
-                to_address=body.to_address,
-                amount=body.amount,
-                idempotency_key=body.idempotency_key,
-                asset=body.asset,
-                network=body.network,
-                token_contract=body.token_contract,
-                decimals=body.decimals,
-                domain=body.domain,
-                category=body.category,
-                wait_for_receipt=body.wait_for_receipt,
+                params=body.params,
                 task_id=body.task_id,
                 trust_attestation=body.trust_attestation,
                 approval_id=body.approval_id,
@@ -245,6 +203,6 @@ def build_oss_router(
         csv_text = await asyncio.to_thread(service.export_transactions_csv, agent_id=agent_id)
         return PlainTextResponse(content=csv_text, media_type="text/csv")
 
-    _register_stripe_routes(router, service)
+    _register_payment_rail_routes(router, service)
     _register_revocation_routes(router, revocation_store)
     return router

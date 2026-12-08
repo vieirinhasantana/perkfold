@@ -32,111 +32,44 @@ async def _notify_if_pending(
             logger.warning("Pending approval notification failed for %s: %s", rec.id, exc)
 
 
-def _register_stripe_tools(
+def _register_universal_tools(
     mcp: DualTransportMCPServer,
     service: PerkfoldService,
     resolve_agent_id: Callable[[], str],
 ) -> None:
     @mcp.tool()
-    async def perkfold_pay_stripe(
+    async def perkfold_list_rails() -> dict[str, list[dict[str, Any]]]:
+        """List all configured payment rails (Stripe, EVM crypto, Pix/webhooks, plugins)."""
+        return {"rails": await asyncio.to_thread(service.list_rails)}
+
+    @mcp.tool()
+    async def perkfold_pay(
+        rail: str,
         amount: str,
         currency: str,
-        merchant: str,
+        recipient: str,
+        domain: str,
         idempotency_key: str,
-        domain: str = "api.stripe.com",
-        payment_method: str | None = None,
-        customer: str | None = None,
-        confirm: bool = True,
+        category: str = "",
         description: str | None = None,
-        category: str = "",
+        params: dict[str, Any] | None = None,
         task_id: str | None = None,
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
     ) -> dict[str, Any]:
-        """Authorize via PolicyEngine/AP2 and create a Stripe PaymentIntent."""
-        return await service.pay_stripe(
+        """Authorize via PolicyEngine/AP2 and pay on any configured connector rail."""
+        return await service.pay(
             resolve_agent_id(),
+            rail=rail,
             amount=amount,
             currency=currency,
-            merchant=merchant,
+            recipient=recipient,
             domain=domain,
             idempotency_key=idempotency_key,
-            payment_method=payment_method,
-            customer=customer,
-            confirm=confirm,
+            category=category,
             description=description,
-            category=category,
-            task_id=task_id,
-            trust_attestation=trust_attestation,
-            approval_id=approval_id,
-            ap2_mandate_jwt=ap2_mandate_jwt,
-        )
-
-    @mcp.tool()
-    async def perkfold_issue_stripe_virtual_card(
-        amount: str,
-        currency: str,
-        merchant: str,
-        idempotency_key: str,
-        domain: str = "issuing.stripe.com",
-        cardholder_id: str | None = None,
-        spending_limit_interval: str = "all_time",
-        allowed_categories: list[str] | None = None,
-        category: str = "",
-        task_id: str | None = None,
-        trust_attestation: str | None = None,
-        approval_id: str | None = None,
-        ap2_mandate_jwt: str | None = None,
-    ) -> dict[str, Any]:
-        """Authorize via PolicyEngine/AP2 and issue a capped Stripe Issuing virtual card."""
-        return await service.issue_stripe_virtual_card(
-            resolve_agent_id(),
-            amount=amount,
-            currency=currency,
-            merchant=merchant,
-            domain=domain,
-            idempotency_key=idempotency_key,
-            cardholder_id=cardholder_id,
-            spending_limit_interval=spending_limit_interval,
-            allowed_categories=allowed_categories,
-            category=category,
-            task_id=task_id,
-            trust_attestation=trust_attestation,
-            approval_id=approval_id,
-            ap2_mandate_jwt=ap2_mandate_jwt,
-        )
-
-    @mcp.tool()
-    async def perkfold_pay_crypto(
-        to_address: str,
-        amount: str,
-        idempotency_key: str,
-        asset: str = "USDC",
-        network: str | None = None,
-        token_contract: str | None = None,
-        decimals: int = 6,
-        domain: str = "base.org",
-        category: str = "",
-        wait_for_receipt: bool = False,
-        task_id: str | None = None,
-        trust_attestation: str | None = None,
-        approval_id: str | None = None,
-        ap2_mandate_jwt: str | None = None,
-    ) -> dict[str, Any]:
-        """Authorize via PolicyEngine/AP2 and send an ERC-20 crypto transfer (e.g. USDC)."""
-        return await service.pay_crypto(
-            resolve_agent_id(),
-            to_address=to_address,
-            amount=amount,
-            idempotency_key=idempotency_key,
-            asset=asset,
-            network=network,
-            token_contract=token_contract,
-            decimals=decimals,
-            domain=domain,
-            category=category,
-            wait_for_receipt=wait_for_receipt,
+            params=params,
             task_id=task_id,
             trust_attestation=trust_attestation,
             approval_id=approval_id,
@@ -337,4 +270,4 @@ def register_mcp_tools(
         """Close an MPP session, settling actual spend and releasing unused budget."""
         return await asyncio.to_thread(service.close_mpp_session, session_id)
 
-    _register_stripe_tools(mcp, service, resolve_agent_id)
+    _register_universal_tools(mcp, service, resolve_agent_id)

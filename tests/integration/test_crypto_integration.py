@@ -101,30 +101,36 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client,
     ):
-        # 1. Auto-approved transfer settles $15.00 USDC and replays idempotently
+        # 1. Auto-approved transfer settles $15.00 USDC via unified evm_crypto rail
         ok = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "15.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "idempotency_key": "cry-1",
             },
         )
         assert ok.status_code == 200
         ok_body = ok.json()
-        assert ok_body["from_address"] == _DUMMY_SIGNER
-        assert ok_body["to_address"] == _RECIPIENT
-        assert ok_body["tx_hash"] == f"0x{1:064x}"
+        assert ok_body["metadata"]["from_address"] == _DUMMY_SIGNER
+        assert ok_body["recipient"] == _RECIPIENT
+        assert ok_body["provider_ref"] == f"0x{1:064x}"
         assert ok_body["receipt_hash"]
         assert Account.recover_transaction(broadcasts[0]) == _DUMMY_SIGNER
 
         replay = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "15.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "idempotency_key": "cry-1",
             },
         )
@@ -134,11 +140,14 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
 
         # 2. Same idempotency_key with different amount -> 409 IDEMPOTENCY_MISMATCH
         mismatch = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "16.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "idempotency_key": "cry-1",
             },
         )
@@ -147,11 +156,14 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
 
         # 3. Blocked category -> 403 without broadcasting
         denied = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "10.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "category": "gambling",
                 "idempotency_key": "cry-denied",
             },
@@ -161,11 +173,14 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
 
         # 4. Upstream RPC error -> 502 and reservation released
         fail_rpc = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "20.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "idempotency_key": "cry-rpc-fail",
             },
         )
@@ -187,11 +202,14 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
         svc.resolve_approval(pending.id, approved=True, reason="ops approved crypto")
 
         paid_human = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "85.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "idempotency_key": "cry-85",
                 "approval_id": pending.id,
             },
@@ -199,7 +217,7 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
         assert paid_human.status_code == 200
         assert svc.get_budget("crypto-agent-01")["settled_micros"] == to_micros("100.00")
 
-        # 6. MCP tool perkfold_pay_crypto & A2A skill pay-crypto
+        # 6. MCP tool perkfold_pay & A2A skill pay
         mcp_res = await client.post(
             "/mcp",
             headers={
@@ -211,10 +229,13 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "perkfold_pay_crypto",
+                    "name": "perkfold_pay",
                     "arguments": {
-                        "to_address": _RECIPIENT,
+                        "rail": "evm_crypto",
                         "amount": "5.00",
+                        "currency": "USDC",
+                        "recipient": _RECIPIENT,
+                        "domain": "base.org",
                         "idempotency_key": "cry-mcp-1",
                     },
                 },
@@ -227,9 +248,15 @@ async def test_crypto_transfer_policy_idempotency_rollback_mcp_and_a2a() -> None
             "/a2a/tasks",
             json={
                 "caller_agent_id": "crypto-agent-01",
-                "skill_id": "pay-crypto",
+                "skill_id": "pay",
                 "idempotency_key": "cry-a2a-1",
-                "input": {"to_address": _RECIPIENT, "amount": "5.00"},
+                "input": {
+                    "rail": "evm_crypto",
+                    "amount": "5.00",
+                    "currency": "USDC",
+                    "recipient": _RECIPIENT,
+                    "domain": "base.org",
+                },
             },
         )
         assert a2a_res.status_code == 200
@@ -350,12 +377,15 @@ async def test_real_eip3009_x402_end_to_end_and_unconfigured_503() -> None:
         ) as client,
     ):
         resp = await client.post(
-            "/oss/crypto/transfers",
+            "/oss/payments",
             json={
                 "agent_id": "crypto-agent-01",
-                "to_address": _RECIPIENT,
+                "rail": "evm_crypto",
                 "amount": "1.00",
+                "currency": "USDC",
+                "recipient": _RECIPIENT,
+                "domain": "base.org",
                 "idempotency_key": "unconf-1",
             },
         )
-        assert resp.status_code == 503
+        assert resp.status_code == 404

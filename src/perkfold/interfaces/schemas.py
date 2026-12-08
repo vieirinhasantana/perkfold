@@ -58,69 +58,19 @@ class ApprovalRequestBody(BaseModel):
         return _coerce_decimal_amount(value)
 
 
-class StripePaymentBody(BaseModel):
-    """Payload for POST /oss/stripe/payment-intents."""
+class UniversalPaymentBody(BaseModel):
+    """Payload for POST /oss/payments (any pluggable PaymentConnector rail)."""
 
     agent_id: str
+    rail: str
     amount: Decimal
-    currency: str = "USD"
-    merchant: str
-    domain: str = "api.stripe.com"
+    currency: str
+    recipient: str
+    domain: str
     idempotency_key: str
-    payment_method: str | None = None
-    customer: str | None = None
-    confirm: bool = True
+    category: str = ""
     description: str | None = None
-    category: str = ""
-    task_id: str | None = None
-    trust_attestation: str | None = None
-    approval_id: str | None = None
-    ap2_mandate_jwt: str | None = None
-
-    @field_validator("amount", mode="before")
-    @classmethod
-    def _normalize_amount(cls, value: Any) -> Decimal:
-        return _coerce_decimal_amount(value)
-
-
-class StripeVirtualCardBody(BaseModel):
-    """Payload for POST /oss/stripe/virtual-cards."""
-
-    agent_id: str
-    amount: Decimal
-    currency: str = "USD"
-    merchant: str
-    domain: str = "issuing.stripe.com"
-    idempotency_key: str
-    cardholder_id: str | None = None
-    spending_limit_interval: str = "all_time"
-    allowed_categories: list[str] = Field(default_factory=list)
-    category: str = ""
-    task_id: str | None = None
-    trust_attestation: str | None = None
-    approval_id: str | None = None
-    ap2_mandate_jwt: str | None = None
-
-    @field_validator("amount", mode="before")
-    @classmethod
-    def _normalize_amount(cls, value: Any) -> Decimal:
-        return _coerce_decimal_amount(value)
-
-
-class CryptoTransferBody(BaseModel):
-    """Payload for POST /oss/crypto/transfers."""
-
-    agent_id: str
-    to_address: str
-    amount: Decimal
-    idempotency_key: str
-    asset: str = "USDC"
-    network: str | None = None
-    token_contract: str | None = None
-    decimals: int = 6
-    domain: str = "base.org"
-    category: str = ""
-    wait_for_receipt: bool = False
+    params: dict[str, Any] = Field(default_factory=dict)
     task_id: str | None = None
     trust_attestation: str | None = None
     approval_id: str | None = None

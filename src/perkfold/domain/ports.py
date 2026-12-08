@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -289,5 +289,140 @@ class CryptoPaymentGateway(Protocol):
         token_contract: str | None = None,
         wait_for_receipt: bool = False,
     ) -> CryptoTransferResult: ...
+
+    async def aclose(self) -> None: ...
+
+
+ZERO_DECIMAL_CURRENCIES = frozenset(
+    {
+        "BIF",
+        "CLP",
+        "DJF",
+        "GNF",
+        "JPY",
+        "KMF",
+        "KRW",
+        "MGA",
+        "PYG",
+        "RWF",
+        "UGX",
+        "VND",
+        "VUV",
+        "XAF",
+        "XOF",
+        "XPF",
+    }
+)
+
+THREE_DECIMAL_CURRENCIES = frozenset({"BHD", "JOD", "KWD", "OMR", "TND"})
+
+
+def micros_per_minor_unit(currency: str) -> int:
+    """Return integer micros per minor currency unit (ISO-4217 minor units)."""
+    code = currency.upper()
+    if code in ZERO_DECIMAL_CURRENCIES:
+        return 1_000_000
+    if code in THREE_DECIMAL_CURRENCIES:
+        return 1_000
+    return 10_000
+
+
+def micros_to_stripe_minor(amount_micros: int, currency: str) -> int:
+    """Convert internal 1e-6 micros into integer minor units without silent rounding."""
+    if amount_micros <= 0:
+        raise ValueError("Stripe payment amount must be positive")
+    divisor = micros_per_minor_unit(currency)
+    if amount_micros % divisor != 0:
+        raise ValueError(
+            f"Amount {amount_micros} micros cannot be represented exactly "
+            f"in {currency.upper()} minor units"
+        )
+    return amount_micros // divisor
+
+
+def stripe_minor_to_micros(amount_minor: int, currency: str) -> int:
+    """Convert integer minor currency units into internal 1e-6 micros."""
+    if amount_minor <= 0:
+        raise ValueError("Stripe minor amount must be positive")
+    return amount_minor * micros_per_minor_unit(currency)
+
+
+class ConnectorExecutionError(RuntimeError):
+    """Raised when a pluggable PaymentConnector fails during execution."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        provider_code: str | None = None,
+        rail: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.provider_code = provider_code
+        self.rail = rail
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentRailInfo:
+    """Metadata describing a registered payment rail/connector."""
+
+    name: str
+    description: str
+    supported_currencies: tuple[str, ...] = ()
+    kind: str = "builtin"
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentRequest:
+    """Canonical outbound payment request passed to a PaymentConnector."""
+
+    rail: str
+    agent_id: str
+    amount_micros: int
+    currency: str
+    recipient: str
+    domain: str
+    idempotency_key: str
+    category: str = ""
+    description: str | None = None
+    reservation_id: str | None = None
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentExecutionResult:
+    """Canonical result returned by any PaymentConnector implementation."""
+
+    rail: str
+    provider_ref: str
+    status: str = "settled"
+    receipt_url: str | None = None
+    settle_immediately: bool = True
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class PaymentConnector(Protocol):
+    """Universal pluggable outbound payment rail port."""
+
+    @property
+    def info(self) -> PaymentRailInfo: ...
+
+    async def execute(self, request: PaymentRequest) -> PaymentExecutionResult: ...
+
+    async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class PaymentConnectorRegistry(Protocol):
+    """Registry holding active PaymentConnector implementations keyed by rail name."""
+
+    def register(self, connector: PaymentConnector) -> None: ...
+
+    def get(self, rail: str) -> PaymentConnector | None: ...
+
+    def list_rails(self) -> list[PaymentRailInfo]: ...
 
     async def aclose(self) -> None: ...

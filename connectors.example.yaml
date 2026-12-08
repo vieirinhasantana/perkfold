@@ -1,0 +1,57 @@
+# Unified payment connector catalog for Perkfold (Stripe, EVM USDC, Pix, PayPal, Brex, Ramp).
+# Copy to connectors.yaml, set PERKFOLD_CONNECTORS_PATH=./connectors.yaml,
+# and keep all referenced secrets ONLY inside the Perkfold server environment.
+
+connectors:
+  - name: stripe
+    type: stripe
+    secret_key_env: PERKFOLD_STRIPE_SECRET_KEY
+    api_base_url_env: PERKFOLD_STRIPE_API_BASE_URL
+    cardholder_id_env: PERKFOLD_STRIPE_CARDHOLDER_ID
+
+  - name: evm_crypto
+    type: evm_crypto
+    rpc_url_env: PERKFOLD_EVM_RPC_URL
+    private_key_env: PERKFOLD_EVM_PRIVATE_KEY
+    network: base-sepolia
+    asset: USDC
+
+  - name: pix
+    type: webhook
+    description: "Pix instant payments in BRL via local PSP bridge (Asaas / Stark Bank / Efí)"
+    url: https://pix-bridge.example.com/v1/transfers
+    method: POST
+    supported_currencies: ["BRL"]
+    auth_type: hmac_sha256
+    auth_secret_env: PIX_CONNECTOR_HMAC_SECRET
+    timeout_seconds: 20.0
+    ref_field: e2e_id
+    status_field: status
+    receipt_url_field: receipt_url
+
+  - name: paypal
+    type: webhook
+    description: "PayPal Payouts / Checkout HTTP adapter"
+    url: https://paypal-bridge.example.com/v1/payouts
+    method: POST
+    supported_currencies: ["USD", "EUR", "BRL"]
+    auth_type: bearer
+    auth_secret_env: PAYPAL_CONNECTOR_TOKEN
+    timeout_seconds: 20.0
+    ref_field: batch_id
+    status_field: batch_status
+    receipt_url_field: receipt_url
+
+  - name: brex
+    type: webhook
+    description: "Corporate card / bill-pay connector (Brex or Ramp adapter)"
+    url: https://brex-bridge.example.com/v1/payments
+    method: POST
+    supported_currencies: ["USD"]
+    auth_type: header
+    auth_header: X-Connector-Key
+    auth_secret_env: BREX_CONNECTOR_API_KEY
+    timeout_seconds: 20.0
+    ref_field: id
+    status_field: status
+    receipt_url_field: receipt_url

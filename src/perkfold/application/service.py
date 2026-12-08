@@ -10,9 +10,8 @@ from core_auth import MLDSAKeyPair, PublicKeyInput, RevocationStore
 
 from perkfold.application.use_cases.approvals import ApprovalUseCases
 from perkfold.application.use_cases.budget import BudgetUseCases
-from perkfold.application.use_cases.crypto_payments import CryptoPaymentUseCase
 from perkfold.application.use_cases.mpp_sessions import MPPSessionUseCases
-from perkfold.application.use_cases.stripe_payments import StripePaymentUseCase
+from perkfold.application.use_cases.universal_payments import UniversalPaymentUseCase
 from perkfold.application.use_cases.x402_payments import X402PaymentUseCase
 from perkfold.domain.entities import (
     ApprovalRecord,
@@ -21,10 +20,9 @@ from perkfold.domain.entities import (
     SpendPolicy,
 )
 from perkfold.domain.ports import (
-    CryptoPaymentGateway,
     LedgerPort,
+    PaymentConnectorRegistry,
     PerkfoldRepository,
-    StripePaymentGateway,
     X402PaymentGateway,
 )
 
@@ -41,10 +39,7 @@ class PerkfoldService:
         signing_key: MLDSAKeyPair | None = None,
         trust_public_key: PublicKeyInput | None = None,
         x402_gateway: X402PaymentGateway | None = None,
-        stripe_gateway: StripePaymentGateway | None = None,
-        stripe_default_cardholder_id: str | None = None,
-        crypto_gateway: CryptoPaymentGateway | None = None,
-        evm_default_network: str = "base-sepolia",
+        connector_registry: PaymentConnectorRegistry | None = None,
         default_org_id: str = "local",
         revocation_store: RevocationStore | None = None,
         issuer: str = "perkfold-oss",
@@ -73,23 +68,13 @@ class PerkfoldService:
         self._x402 = X402PaymentUseCase(
             ledger=ledger, budget=self._budget, gateway=x402_gateway, store=store
         )
-        self._stripe = StripePaymentUseCase(
+        self._universal = UniversalPaymentUseCase(
             ledger=ledger,
             store=store,
             budget=self._budget,
             signing_key=self.signing_key,
-            gateway=stripe_gateway,
+            registry=connector_registry,
             revocation_store=revocation_store,
-            default_cardholder_id=stripe_default_cardholder_id,
-        )
-        self._crypto = CryptoPaymentUseCase(
-            ledger=ledger,
-            store=store,
-            budget=self._budget,
-            signing_key=self.signing_key,
-            gateway=crypto_gateway,
-            revocation_store=revocation_store,
-            default_network=evm_default_network,
         )
 
     def upsert_policy(self, policy: SpendPolicy) -> SpendPolicy:
@@ -303,112 +288,44 @@ class PerkfoldService:
     def close_mpp_session(self, session_id: str) -> dict[str, Any]:
         return self._mpp.close_mpp_session(session_id)
 
-    async def pay_stripe(
-        self,
-        agent_id: str,
-        *,
-        amount: Decimal | int | str,
-        currency: str,
-        merchant: str,
-        domain: str = "api.stripe.com",
-        idempotency_key: str,
-        payment_method: str | None = None,
-        customer: str | None = None,
-        confirm: bool = True,
-        description: str | None = None,
-        category: str = "",
-        task_id: str | None = None,
-        trust_attestation: str | None = None,
-        approval_id: str | None = None,
-        ap2_mandate_jwt: str | None = None,
-    ) -> dict[str, Any]:
-        return await self._stripe.pay_stripe(
-            agent_id,
-            amount=amount,
-            currency=currency,
-            merchant=merchant,
-            domain=domain,
-            idempotency_key=idempotency_key,
-            payment_method=payment_method,
-            customer=customer,
-            confirm=confirm,
-            description=description,
-            category=category,
-            task_id=task_id,
-            trust_attestation=trust_attestation,
-            approval_id=approval_id,
-            ap2_mandate_jwt=ap2_mandate_jwt,
-        )
-
-    async def issue_stripe_virtual_card(
-        self,
-        agent_id: str,
-        *,
-        amount: Decimal | int | str,
-        currency: str,
-        merchant: str,
-        domain: str = "issuing.stripe.com",
-        idempotency_key: str,
-        cardholder_id: str | None = None,
-        spending_limit_interval: str = "all_time",
-        allowed_categories: list[str] | None = None,
-        category: str = "",
-        task_id: str | None = None,
-        trust_attestation: str | None = None,
-        approval_id: str | None = None,
-        ap2_mandate_jwt: str | None = None,
-    ) -> dict[str, Any]:
-        return await self._stripe.issue_stripe_virtual_card(
-            agent_id,
-            amount=amount,
-            currency=currency,
-            merchant=merchant,
-            domain=domain,
-            idempotency_key=idempotency_key,
-            cardholder_id=cardholder_id,
-            spending_limit_interval=spending_limit_interval,
-            allowed_categories=allowed_categories,
-            category=category,
-            task_id=task_id,
-            trust_attestation=trust_attestation,
-            approval_id=approval_id,
-            ap2_mandate_jwt=ap2_mandate_jwt,
-        )
-
     def reconcile_stripe_webhook(self, event: dict[str, Any]) -> dict[str, Any]:
-        return self._stripe.reconcile_webhook_event(event)
+        """Reconcile verified Stripe webhook events against held ledger reservations."""
+        return self._universal.reconcile_stripe_webhook(event)
 
-    async def pay_crypto(
+    def list_rails(self) -> list[dict[str, Any]]:
+        """List all registered payment rails available for universal payment execution."""
+        return self._universal.list_rails()
+
+    async def pay(
         self,
         agent_id: str,
         *,
-        to_address: str,
+        rail: str,
         amount: Decimal | int | str,
+        currency: str,
+        recipient: str,
+        domain: str,
         idempotency_key: str,
-        asset: str = "USDC",
-        network: str | None = None,
-        token_contract: str | None = None,
-        decimals: int = 6,
-        domain: str = "base.org",
         category: str = "",
-        wait_for_receipt: bool = False,
+        description: str | None = None,
+        params: dict[str, Any] | None = None,
         task_id: str | None = None,
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
     ) -> dict[str, Any]:
-        return await self._crypto.pay_crypto(
+        """Execute a policy-checked payment on any registered connector rail."""
+        return await self._universal.pay(
             agent_id,
-            to_address=to_address,
+            rail=rail,
             amount=amount,
-            idempotency_key=idempotency_key,
-            asset=asset,
-            network=network,
-            token_contract=token_contract,
-            decimals=decimals,
+            currency=currency,
+            recipient=recipient,
             domain=domain,
+            idempotency_key=idempotency_key,
             category=category,
-            wait_for_receipt=wait_for_receipt,
+            description=description,
+            params=params,
             task_id=task_id,
             trust_attestation=trust_attestation,
             approval_id=approval_id,

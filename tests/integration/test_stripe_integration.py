@@ -86,32 +86,36 @@ async def test_stripe_payment_intent_policy_settle_release_and_human_approval() 
     ):
         # 1. Auto-approved PaymentIntent settles ledger and records receipt_url
         ok = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "15.00",
                 "currency": "USD",
-                "merchant": "OpenAI Credits",
+                "recipient": "OpenAI Credits",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-ok-1",
-                "payment_method": "pm_card_visa",
+                "params": {"payment_method": "pm_card_visa"},
             },
         )
         assert ok.status_code == 200
         ok_body = ok.json()
         assert ok_body["settled"] is True
-        assert ok_body["payment_intent_id"] == "pi_1"
+        assert ok_body["provider_ref"] == "pi_1"
         assert ok_body["receipt_url"] == "https://pay.stripe.com/receipts/ch_1"
         assert ok_body["receipt_hash"]
         assert service.get_budget("stripe-agent-01")["settled_micros"] == to_micros("15.00")
 
         # 2. Policy-denied blocked category -> 403, zero Stripe HTTP calls, zero reservations
         denied = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "10.00",
                 "currency": "USD",
-                "merchant": "Casino",
+                "recipient": "Casino",
+                "domain": "api.stripe.com",
                 "category": "gambling",
                 "idempotency_key": "pi-denied-1",
             },
@@ -122,14 +126,16 @@ async def test_stripe_payment_intent_policy_settle_release_and_human_approval() 
 
         # 3. Upstream Stripe 402 card_declined -> 502 and reservation released
         declined = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "20.00",
                 "currency": "USD",
-                "merchant": "OpenAI Credits",
+                "recipient": "OpenAI Credits",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-declined-1",
-                "payment_method": "pm_card_chargeDeclined",
+                "params": {"payment_method": "pm_card_chargeDeclined"},
             },
         )
         assert declined.status_code == 502
@@ -150,12 +156,14 @@ async def test_stripe_payment_intent_policy_settle_release_and_human_approval() 
 
         # Direct call without approval_id must be blocked by policy
         blocked_direct = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "85.00",
                 "currency": "USD",
-                "merchant": "AWS Cloud",
+                "recipient": "AWS Cloud",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-unapproved-85",
             },
         )
@@ -165,15 +173,17 @@ async def test_stripe_payment_intent_policy_settle_release_and_human_approval() 
         assert resolved.status == PolicyDecision.APPROVED.value
 
         paid_human = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "85.00",
                 "currency": "USD",
-                "merchant": "AWS Cloud",
+                "recipient": "AWS Cloud",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-approved-85",
                 "approval_id": pending.id,
-                "payment_method": "pm_card_visa",
+                "params": {"payment_method": "pm_card_visa"},
             },
         )
         assert paid_human.status_code == 200
@@ -226,23 +236,29 @@ async def test_stripe_virtual_card_mcp_a2a_and_signed_webhook_reconciliation() -
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client,
     ):
-        # 1. REST Issuing virtual card reserves $25.00
+        # 1. REST Issuing virtual card via unified /oss/payments reserves $25.00
         card_resp = await client.post(
-            "/oss/stripe/virtual-cards",
+            "/oss/payments",
             headers=auth_headers,
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "25.00",
                 "currency": "USD",
-                "merchant": "Anthropic API",
+                "recipient": "Anthropic API",
+                "domain": "issuing.stripe.com",
                 "idempotency_key": "card-rest-1",
-                "spending_limit_interval": "per_authorization",
+                "params": {
+                    "mode": "virtual_card",
+                    "spending_limit_interval": "per_authorization",
+                },
             },
         )
         assert card_resp.status_code == 200
         card_data = card_resp.json()
-        assert card_data["card_id"] == "ic_card-rest-1"
-        assert card_data["last4"] == "8888"
+        assert card_data["settled"] is False
+        assert card_data["provider_ref"].endswith("card-rest-1")
+        assert card_data["metadata"]["last4"] == "8888"
         res_id = card_data["reservation_id"]
         assert service.get_budget("stripe-agent-01")["pending_micros"] == to_micros("25.00")
 
@@ -291,7 +307,7 @@ async def test_stripe_virtual_card_mcp_a2a_and_signed_webhook_reconciliation() -
         assert budget["settled_micros"] == to_micros("18.50")
         assert budget["pending_micros"] == 0
 
-        # 4. MCP tool call issues another virtual card
+        # 4. MCP perkfold_pay issues another virtual card
         mcp_resp = await client.post(
             "/mcp",
             headers={
@@ -304,42 +320,48 @@ async def test_stripe_virtual_card_mcp_a2a_and_signed_webhook_reconciliation() -
                 "id": 7,
                 "method": "tools/call",
                 "params": {
-                    "name": "perkfold_issue_stripe_virtual_card",
+                    "name": "perkfold_pay",
                     "arguments": {
+                        "rail": "stripe",
                         "amount": "12.00",
                         "currency": "USD",
-                        "merchant": "Vercel",
+                        "recipient": "Vercel",
+                        "domain": "issuing.stripe.com",
                         "idempotency_key": "card-mcp-1",
+                        "params": {"mode": "virtual_card"},
                     },
                 },
             },
         )
         assert mcp_resp.status_code == 200
         mcp_card = mcp_resp.json()["result"]["structuredContent"]
-        assert mcp_card["card_id"] == "ic_card-mcp-1"
+        assert mcp_card["provider_ref"].endswith("card-mcp-1")
 
-        # 5. A2A skill issues a virtual card
+        # 5. A2A pay skill issues a virtual card
         a2a_resp = await client.post(
             "/a2a/tasks",
             headers=auth_headers,
             json={
                 "caller_agent_id": "stripe-agent-01",
-                "skill_id": "issue-stripe-virtual-card",
+                "skill_id": "pay",
                 "idempotency_key": "card-a2a-1",
                 "input": {
+                    "rail": "stripe",
                     "amount": "10.00",
                     "currency": "USD",
-                    "merchant": "Linear",
+                    "recipient": "Linear",
+                    "domain": "issuing.stripe.com",
+                    "params": {"mode": "virtual_card"},
                 },
             },
         )
         assert a2a_resp.status_code == 200
         a2a_body = a2a_resp.json()
         assert a2a_body["state"] == "completed"
-        assert a2a_body["output"]["card_id"] == "ic_card-a2a-1"
+        assert a2a_body["output"]["provider_ref"].endswith("card-a2a-1")
 
 
-async def test_stripe_endpoints_return_503_when_unconfigured() -> None:
+async def test_unconfigured_stripe_rail_and_webhook_return_404_and_503() -> None:
     app = create_app(policy=load_policy_yaml(STRIPE_POLICY_YAML))
     async with (
         app.router.lifespan_context(app),
@@ -348,16 +370,18 @@ async def test_stripe_endpoints_return_503_when_unconfigured() -> None:
         ) as client,
     ):
         resp = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "stripe-agent-01",
+                "rail": "stripe",
                 "amount": "5.00",
                 "currency": "USD",
-                "merchant": "OpenAI",
+                "recipient": "OpenAI",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-unconfigured",
             },
         )
-        assert resp.status_code == 503
+        assert resp.status_code == 404
 
         wh_resp = await client.post(
             "/webhooks/stripe",

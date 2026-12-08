@@ -13,15 +13,15 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
 - **`application/`** *(use cases orchestrating domain + ports)*
   - `use_cases/budget.py`: `BudgetUseCases` (policy CRUD, kill switch, budget summary, dry-run checks)
   - `use_cases/approvals.py`: `ApprovalUseCases` (reserve budget, human escalation, AP2 mandates, scoped JWT credentials)
-  - `use_cases/crypto_payments.py`: `CryptoPaymentUseCase` (policy/AP2 + atomic reserve + EVM ERC-20 transfers + strict idempotency)
   - `use_cases/mpp_sessions.py`: `MPPSessionUseCases` (open/charge/close streaming micropayment sessions)
-  - `use_cases/stripe_payments.py`: `StripePaymentUseCase` (policy/AP2 + atomic reserve + Stripe PaymentIntents/Issuing + webhook reconciliation)
+  - `use_cases/universal_payments.py`: `UniversalPaymentUseCase` (policy/AP2 + atomic reserve + TTL + strict idempotency + Stripe webhook reconciliation over any `PaymentConnector`)
   - `use_cases/x402_payments.py`: `X402PaymentUseCase` (policy + atomic reserve + settle/release around x402 calls)
   - `service.py`: `PerkfoldService` public facade composing all use-case classes
 - **`infrastructure/`** *(concrete adapters)*
   - `config/policy_loader.py`: `load_policy_yaml()` (PyYAML parsing)
   - `config/settings.py`: `PerkfoldSettings.from_env()` & zero-dependency `.env` loader
   - `persistence/`: `PerkfoldStore` (SQLite), `PostgresPerkfoldStore`, `PostgresPerkfoldLedger`, and plug-and-play DSN factories (`create_perkfold_store`, `create_perkfold_ledger`)
+  - `connectors/`: `InMemoryConnectorRegistry`, `StripeRailConnector`, `EvmCryptoRailConnector`, `HttpWebhookConnector`, unified `load_connectors_yaml` (`connectors.example.yaml`), and `discover_plugin_connectors` (`perkfold.connectors`)
   - `gateways/evm_gateway.py`: `HttpxEvmCryptoGateway` (`CryptoPaymentGateway`) for direct ERC-20 transfers; EIP-3009 x402 settlement uses `core_x402.EvmX402Settler` from `agent-suite-oss[crypto]`
   - `gateways/stripe_gateway.py`: `HttpxStripeGateway` implementing `StripePaymentGateway` and `verify_stripe_webhook_signature()`
   - `gateways/x402_gateway.py`: `HttpxX402Gateway` implementing `X402PaymentGateway` via `httpx` + `core_x402.X402Client`

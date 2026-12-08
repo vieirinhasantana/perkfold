@@ -345,40 +345,46 @@ async def test_strict_payload_hash_idempotency_and_multi_agent_isolation() -> No
         ) as client,
     ):
         pi_ok = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "idem-agent-1",
+                "rail": "stripe",
                 "amount": "10.00",
                 "currency": "USD",
-                "merchant": "Cloud",
+                "recipient": "Cloud",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-http-1",
-                "payment_method": "pm_card_visa",
+                "params": {"payment_method": "pm_card_visa"},
             },
         )
         assert pi_ok.status_code == 200
         pi_replay = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "idem-agent-1",
+                "rail": "stripe",
                 "amount": "10.00",
                 "currency": "USD",
-                "merchant": "Cloud",
+                "recipient": "Cloud",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-http-1",
-                "payment_method": "pm_card_visa",
+                "params": {"payment_method": "pm_card_visa"},
             },
         )
         assert pi_replay.status_code == 200
         assert stripe_calls.count("/v1/payment_intents") == 1
 
         pi_conflict = await client.post(
-            "/oss/stripe/payment-intents",
+            "/oss/payments",
             json={
                 "agent_id": "idem-agent-1",
+                "rail": "stripe",
                 "amount": "11.00",
                 "currency": "USD",
-                "merchant": "Cloud",
+                "recipient": "Cloud",
+                "domain": "api.stripe.com",
                 "idempotency_key": "pi-http-1",
-                "payment_method": "pm_card_visa",
+                "params": {"payment_method": "pm_card_visa"},
             },
         )
         assert pi_conflict.status_code == 409
@@ -398,13 +404,16 @@ async def test_strict_payload_hash_idempotency_and_multi_agent_isolation() -> No
         assert apr_conflict.status_code == 409
 
         card_resp = await client.post(
-            "/oss/stripe/virtual-cards",
+            "/oss/payments",
             json={
                 "agent_id": "idem-agent-1",
+                "rail": "stripe",
                 "amount": "12.00",
                 "currency": "USD",
-                "merchant": "Cloud",
+                "recipient": "Cloud",
+                "domain": "issuing.stripe.com",
                 "idempotency_key": "card-single-1",
+                "params": {"mode": "virtual_card"},
             },
         )
         assert card_resp.status_code == 200

@@ -10,8 +10,10 @@ import httpx
 import pytest
 from core_ledger import to_micros
 
-from perkfold import HttpxStripeGateway, PerkfoldSettings, StripeGatewayError
-from perkfold.application.use_cases.stripe_payments import (
+from perkfold import (
+    HttpxStripeGateway,
+    PerkfoldSettings,
+    StripeGatewayError,
     micros_to_stripe_minor,
     stripe_minor_to_micros,
 )

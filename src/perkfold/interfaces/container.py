@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from core_a2a import TaskStore, create_task_store
@@ -22,8 +24,17 @@ from perkfold.domain.ports import (
     ApprovalNotifier,
     CryptoPaymentGateway,
     LedgerPort,
+    PaymentConnector,
+    PaymentConnectorRegistry,
     PerkfoldRepository,
     StripePaymentGateway,
+)
+from perkfold.infrastructure.connectors import (
+    EvmCryptoRailConnector,
+    InMemoryConnectorRegistry,
+    StripeRailConnector,
+    discover_plugin_connectors,
+    load_connectors_yaml,
 )
 from perkfold.infrastructure.gateways.approval_notifier import A2AApprovalNotifier
 from perkfold.infrastructure.gateways.evm_gateway import HttpxEvmCryptoGateway
@@ -49,6 +60,7 @@ class PerkfoldContainer:
     service: PerkfoldService
     stripe_gateway: StripePaymentGateway | None = None
     crypto_gateway: CryptoPaymentGateway | None = None
+    connector_registry: PaymentConnectorRegistry | None = None
 
     def check_readiness(self) -> bool:
         """Check backing database connectivity for /ready health probes."""
@@ -69,6 +81,7 @@ class PerkfoldContainer:
             self.approval_notifier,
             self.stripe_gateway,
             self.crypto_gateway,
+            self.connector_registry,
         ):
             aclose_fn = getattr(async_client, "aclose", None)
             if callable(aclose_fn):
@@ -102,6 +115,45 @@ def _resolve_crypto_gateway(
             transport=evm_transport,
         )
     return None
+
+
+def _build_connector_registry(
+    *,
+    stripe_gateway: StripePaymentGateway | None,
+    stripe_default_cardholder_id: str | None,
+    stripe_transport: httpx.AsyncBaseTransport | None,
+    crypto_gateway: CryptoPaymentGateway | None,
+    evm_network: str,
+    evm_transport: httpx.AsyncBaseTransport | None,
+    connectors: Sequence[PaymentConnector],
+    connectors_config_path: str | Path | None,
+    connector_transport: httpx.AsyncBaseTransport | None,
+    load_connector_plugins: bool,
+) -> InMemoryConnectorRegistry:
+    registry = InMemoryConnectorRegistry()
+    if connectors_config_path:
+        for yaml_conn in load_connectors_yaml(
+            connectors_config_path,
+            transport=connector_transport,
+            stripe_transport=stripe_transport,
+            evm_transport=evm_transport,
+        ):
+            registry.register(yaml_conn)
+    if stripe_gateway is not None and registry.get("stripe") is None:
+        registry.register(
+            StripeRailConnector(
+                stripe_gateway,
+                default_cardholder_id=stripe_default_cardholder_id,
+            )
+        )
+    if crypto_gateway is not None and registry.get("evm_crypto") is None:
+        registry.register(EvmCryptoRailConnector(crypto_gateway, default_network=evm_network))
+    if load_connector_plugins:
+        for plugin_conn in discover_plugin_connectors():
+            registry.register(plugin_conn)
+    for custom_conn in connectors:
+        registry.register(custom_conn)
+    return registry
 
 
 def _resolve_x402_settler(
@@ -172,6 +224,10 @@ def build_container(
     evm_token_contract: str | None = None,
     evm_chain_id: int | None = None,
     evm_transport: httpx.AsyncBaseTransport | None = None,
+    connectors: Sequence[PaymentConnector] = (),
+    connectors_config_path: str | Path | None = None,
+    connector_transport: httpx.AsyncBaseTransport | None = None,
+    load_connector_plugins: bool = True,
     issuer: str = "perkfold-oss",
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
@@ -197,23 +253,6 @@ def build_container(
         evm_chain_id=evm_chain_id,
         evm_transport=evm_transport,
     )
-    settler = _resolve_x402_settler(
-        x402_settler=x402_settler,
-        x402_facilitator_url=x402_facilitator_url,
-        x402_facilitator_api_key=x402_facilitator_api_key,
-        x402_transport=x402_transport,
-        evm_private_key=evm_private_key,
-        evm_token_contract=evm_token_contract,
-        evm_chain_id=evm_chain_id,
-        crypto_gateway=resolved_crypto_gateway,
-        agent_id=resolved_policy.agent_id,
-    )
-    gateway = HttpxX402Gateway(
-        settler=settler,
-        default_transport=x402_transport,
-        default_network=x402_network,
-        default_asset=x402_asset,
-    )
     resolved_stripe_gateway: StripePaymentGateway | None = stripe_gateway
     if resolved_stripe_gateway is None and stripe_secret_key:
         resolved_stripe_gateway = HttpxStripeGateway(
@@ -222,6 +261,41 @@ def build_container(
             api_version=stripe_api_version,
             transport=stripe_transport,
         )
+    connector_registry = _build_connector_registry(
+        stripe_gateway=resolved_stripe_gateway,
+        stripe_default_cardholder_id=stripe_default_cardholder_id,
+        stripe_transport=stripe_transport,
+        crypto_gateway=resolved_crypto_gateway,
+        evm_network=evm_network,
+        evm_transport=evm_transport,
+        connectors=connectors,
+        connectors_config_path=connectors_config_path,
+        connector_transport=connector_transport,
+        load_connector_plugins=load_connector_plugins,
+    )
+    evm_conn = connector_registry.get("evm_crypto")
+    settler_crypto_gateway = (
+        evm_conn.gateway
+        if isinstance(evm_conn, EvmCryptoRailConnector)
+        else resolved_crypto_gateway
+    )
+    settler = _resolve_x402_settler(
+        x402_settler=x402_settler,
+        x402_facilitator_url=x402_facilitator_url,
+        x402_facilitator_api_key=x402_facilitator_api_key,
+        x402_transport=x402_transport,
+        evm_private_key=evm_private_key,
+        evm_token_contract=evm_token_contract,
+        evm_chain_id=evm_chain_id,
+        crypto_gateway=settler_crypto_gateway,
+        agent_id=resolved_policy.agent_id,
+    )
+    gateway = HttpxX402Gateway(
+        settler=settler,
+        default_transport=x402_transport,
+        default_network=x402_network,
+        default_asset=x402_asset,
+    )
     service = PerkfoldService(
         ledger=ledger,
         store=store,
@@ -229,10 +303,7 @@ def build_container(
         signing_key=signing_key,
         trust_public_key=trust_public_key,
         x402_gateway=gateway,
-        stripe_gateway=resolved_stripe_gateway,
-        stripe_default_cardholder_id=stripe_default_cardholder_id,
-        crypto_gateway=resolved_crypto_gateway,
-        evm_default_network=evm_network,
+        connector_registry=connector_registry,
         default_org_id=default_org_id,
         revocation_store=resolved_revocation,
         issuer=issuer,
@@ -253,4 +324,5 @@ def build_container(
         service=service,
         stripe_gateway=resolved_stripe_gateway,
         crypto_gateway=resolved_crypto_gateway,
+        connector_registry=connector_registry,
     )

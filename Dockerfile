@@ -3,6 +3,7 @@
 FROM python:3.12-slim AS builder
 
 ARG INSTALL_POSTGRES=true
+ARG INSTALL_CRYPTO=false
 
 COPY --from=ghcr.io/astral-sh/uv:0.7 /uv /uvx /bin/
 
@@ -13,19 +14,17 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
-RUN if [ "$INSTALL_POSTGRES" = "true" ]; then \
-      uv sync --frozen --no-dev --no-install-project --extra postgres; \
-    else \
-      uv sync --frozen --no-dev --no-install-project; \
-    fi
+RUN EXTRAS=""; \
+    if [ "$INSTALL_POSTGRES" = "true" ]; then EXTRAS="$EXTRAS --extra postgres"; fi; \
+    if [ "$INSTALL_CRYPTO" = "true" ]; then EXTRAS="$EXTRAS --extra crypto"; fi; \
+    uv sync --frozen --no-dev --no-install-project $EXTRAS
 
 COPY README.md LICENSE ./
 COPY src ./src
-RUN if [ "$INSTALL_POSTGRES" = "true" ]; then \
-      uv sync --frozen --no-dev --no-editable --extra postgres; \
-    else \
-      uv sync --frozen --no-dev --no-editable; \
-    fi
+RUN EXTRAS=""; \
+    if [ "$INSTALL_POSTGRES" = "true" ]; then EXTRAS="$EXTRAS --extra postgres"; fi; \
+    if [ "$INSTALL_CRYPTO" = "true" ]; then EXTRAS="$EXTRAS --extra crypto"; fi; \
+    uv sync --frozen --no-dev --no-editable $EXTRAS
 
 FROM python:3.12-slim AS runtime
 

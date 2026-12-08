@@ -150,6 +150,8 @@ class PerkfoldSettings(BaseModel):
     evm_default_asset: str = "USDC"
     evm_token_contract: str | None = None
     evm_chain_id: int | None = Field(default=None, ge=1)
+    connectors_config_path: str | None = None
+    load_connector_plugins: bool = True
     auth_require: bool = False
     auth_api_keys: list[str] = Field(default_factory=list)
     auth_jwt_public_key_path: str | None = None
@@ -276,10 +278,15 @@ class PerkfoldSettings(BaseModel):
         for env_key, field_name in (
             ("PERKFOLD_EVM_TOKEN_CONTRACT", "evm_token_contract"),
             ("PERKFOLD_EVM_CHAIN_ID", "evm_chain_id"),
+            ("PERKFOLD_CONNECTORS_PATH", "connectors_config_path"),
         ):
             val = _first_nonempty(raw, env_key)
             if val is not None:
                 kwargs[field_name] = val
+
+        plugins_raw = _first_nonempty(raw, "PERKFOLD_LOAD_PLUGINS")
+        if plugins_raw is not None:
+            kwargs["load_connector_plugins"] = _parse_bool(plugins_raw)
 
         db_url = raw.get("PERKFOLD_DATABASE_URL") or raw.get("DATABASE_URL")
         if db_url:

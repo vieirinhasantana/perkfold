@@ -34,7 +34,12 @@ from fastapi import FastAPI
 
 from perkfold._version import __version__
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import ApprovalNotifier, CryptoPaymentGateway, StripePaymentGateway
+from perkfold.domain.ports import (
+    ApprovalNotifier,
+    CryptoPaymentGateway,
+    PaymentConnector,
+    StripePaymentGateway,
+)
 from perkfold.infrastructure.config import (
     PerkfoldSettings,
     ensure_parent_dir,
@@ -143,6 +148,10 @@ def create_app(
     evm_token_contract: str | None = None,
     evm_chain_id: int | None = None,
     evm_transport: httpx.AsyncBaseTransport | None = None,
+    connectors: Sequence[PaymentConnector] = (),
+    connectors_config_path: str | Path | None = None,
+    connector_transport: httpx.AsyncBaseTransport | None = None,
+    load_connector_plugins: bool = True,
     issuer: str = "perkfold-oss",
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
@@ -178,6 +187,10 @@ def create_app(
         evm_token_contract=evm_token_contract,
         evm_chain_id=evm_chain_id,
         evm_transport=evm_transport,
+        connectors=connectors,
+        connectors_config_path=connectors_config_path,
+        connector_transport=connector_transport,
+        load_connector_plugins=load_connector_plugins,
         issuer=issuer,
         db_pool_min_size=db_pool_min_size,
         db_pool_max_size=db_pool_max_size,
@@ -333,6 +346,8 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         evm_default_asset=settings.evm_default_asset,
         evm_token_contract=settings.evm_token_contract,
         evm_chain_id=settings.evm_chain_id,
+        connectors_config_path=settings.connectors_config_path,
+        load_connector_plugins=settings.load_connector_plugins,
         issuer=settings.issuer,
         db_pool_min_size=settings.db_pool_min_size,
         db_pool_max_size=settings.db_pool_max_size,

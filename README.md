@@ -62,9 +62,9 @@ kill_switch: false
 
 | Protocol | Surface |
 | :--- | :--- |
-| MCP tools | `perkfold_get_budget`, `perkfold_check_policy`, `perkfold_issue_intent_mandate`, `perkfold_issue_cart_mandate`, `perkfold_request_approval`, `perkfold_issue_credential`, `perkfold_pay_x402`, `perkfold_pay_stripe`, `perkfold_issue_stripe_virtual_card`, `perkfold_pay_crypto`, `perkfold_open_mpp_session`, `perkfold_charge_mpp_session`, `perkfold_close_mpp_session` |
-| A2A skills | `budget-status`, `check-policy`, `request-approval`, `issue-credential`, `pay-x402`, `pay-stripe`, `issue-stripe-virtual-card`, `pay-crypto`, `open-mpp-session`, `charge-mpp-session`, `close-mpp-session` |
-| REST & Ops | `POST /oss/approvals`, `GET /oss/approvals`, `POST /oss/approvals/{id}/decision`, `POST /oss/stripe/payment-intents`, `POST /oss/stripe/virtual-cards`, `POST /webhooks/stripe`, `POST /oss/crypto/transfers`, `GET/PUT /oss/policies/{agent_id}`, `POST /oss/kill-switch`, `POST /oss/reservations/expire`, `GET /oss/transactions/export.csv`, `POST/GET /oss/revocations`, `GET /.well-known/jwks.json`, `GET /.well-known/oauth-protected-resource`, `GET /health`, `GET /ready`, `GET /metrics` |
+| MCP tools | `perkfold_get_budget`, `perkfold_check_policy`, `perkfold_list_rails`, `perkfold_pay`, `perkfold_issue_intent_mandate`, `perkfold_issue_cart_mandate`, `perkfold_request_approval`, `perkfold_issue_credential`, `perkfold_pay_x402`, `perkfold_open_mpp_session`, `perkfold_charge_mpp_session`, `perkfold_close_mpp_session` |
+| A2A skills | `budget-status`, `check-policy`, `list-rails`, `pay`, `request-approval`, `issue-credential`, `pay-x402`, `open-mpp-session`, `charge-mpp-session`, `close-mpp-session` |
+| REST & Ops | `GET /oss/rails`, `POST /oss/payments`, `POST /webhooks/stripe`, `POST /oss/approvals`, `GET /oss/approvals`, `POST /oss/approvals/{id}/decision`, `GET/PUT /oss/policies/{agent_id}`, `POST /oss/kill-switch`, `POST /oss/reservations/expire`, `GET /oss/transactions/export.csv`, `POST/GET /oss/revocations`, `GET /.well-known/jwks.json`, `GET /.well-known/oauth-protected-resource`, `GET /health`, `GET /ready`, `GET /metrics` |
 
 ## Configuration
 
@@ -89,6 +89,7 @@ Copy `.env.example` to `.env`. OS environment variables override `.env`.
 | `PERKFOLD_WEBHOOK_HMAC_SECRET`, `PERKFOLD_APPROVAL_WEBHOOK_URL`, `PERKFOLD_WORKERS`, `AGENT_SUITE_LOG_JSON` | – / – / `1` / `false` | Signed A2A/human approval webhooks, multi-worker Uvicorn, JSON logs |
 | `X402_NETWORK`, `X402_ASSET`, `X402_FACILITATOR_URL` | `base-sepolia` / `USDC` / – | x402 defaults and remote facilitator endpoint |
 | `PERKFOLD_EVM_RPC_URL`, `PERKFOLD_EVM_PRIVATE_KEY` / `_PATH` | – | Server-only EVM JSON-RPC endpoint (HTTPS in prod) and signer key for direct ERC-20 transfers (`HttpxEvmCryptoGateway`) + EIP-3009 x402 (`core_x402.EvmX402Settler` via `agent-suite-oss[crypto]` / `uv sync --extra crypto`) |
+| `PERKFOLD_CONNECTORS_PATH`, `PERKFOLD_LOAD_PLUGINS` | – / `true` | Optional zero-code YAML webhook connectors ([connectors.example.yaml](connectors.example.yaml)) for Pix/PayPal/Brex/Ramp and `perkfold.connectors` entry-point plugins |
 
 ## PostgreSQL
 

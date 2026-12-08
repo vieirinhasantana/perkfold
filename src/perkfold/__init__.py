@@ -1,5 +1,7 @@
 """perkfold-oss package."""
 
+from core_x402 import EvmX402Settler
+
 from perkfold._version import __version__
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import (
@@ -17,13 +19,18 @@ from perkfold.domain.entities import (
 )
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import (
+    CryptoGatewayError,
+    CryptoTransferResult,
     StripeGatewayError,
     StripePaymentIntentResult,
     StripeVirtualCardResult,
 )
 from perkfold.infrastructure.config.policy_loader import load_policy_yaml
 from perkfold.infrastructure.config.settings import PerkfoldSettings
-from perkfold.infrastructure.gateways import HttpxStripeGateway
+from perkfold.infrastructure.gateways import (
+    HttpxEvmCryptoGateway,
+    HttpxStripeGateway,
+)
 from perkfold.infrastructure.persistence import (
     PerkfoldStore,
     PostgresPerkfoldLedger,
@@ -37,6 +44,10 @@ from perkfold.interfaces.container import build_container
 __all__ = [
     "__version__",
     "ApprovalRecord",
+    "CryptoGatewayError",
+    "CryptoTransferResult",
+    "EvmX402Settler",
+    "HttpxEvmCryptoGateway",
     "HttpxStripeGateway",
     "IdempotencyMismatchError",
     "IdempotencyRecord",

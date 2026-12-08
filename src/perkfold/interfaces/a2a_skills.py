@@ -139,6 +139,33 @@ def _register_stripe_skills(a2a: A2AServer, service: PerkfoldService) -> None:
         )
 
 
+def _register_crypto_skills(a2a: A2AServer, service: PerkfoldService) -> None:
+    @a2a.skill(
+        id="pay-crypto",
+        name="Pay Crypto",
+        description="Authorize spend and execute an EVM ERC-20 transfer (e.g. USDC).",
+        require_idempotency=True,
+    )
+    async def pay_crypto_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        return await service.pay_crypto(
+            envelope.caller_agent_id,
+            to_address=str(envelope.input["to_address"]),
+            amount=str(envelope.input["amount"]),
+            idempotency_key=str(envelope.idempotency_key),
+            asset=str(envelope.input.get("asset", "USDC")),
+            network=envelope.input.get("network"),
+            token_contract=envelope.input.get("token_contract"),
+            decimals=int(envelope.input.get("decimals", 6)),
+            domain=str(envelope.input.get("domain", "base.org")),
+            category=str(envelope.input.get("category", "")),
+            wait_for_receipt=bool(envelope.input.get("wait_for_receipt", False)),
+            task_id=task.task_id,
+            trust_attestation=envelope.trust_attestation,
+            approval_id=envelope.input.get("approval_id"),
+            ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
+        )
+
+
 def register_a2a_skills(
     a2a: A2AServer,
     service: PerkfoldService,
@@ -235,5 +262,31 @@ def register_a2a_skills(
             ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
         )
 
+    @a2a.skill(
+        id="pay-crypto",
+        name="Pay Crypto",
+        description="Authorize spend and execute an EVM ERC-20 transfer (e.g. USDC).",
+        require_idempotency=True,
+    )
+    async def pay_crypto_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
+        return await service.pay_crypto(
+            envelope.caller_agent_id,
+            to_address=str(envelope.input["to_address"]),
+            amount=str(envelope.input["amount"]),
+            idempotency_key=str(envelope.idempotency_key),
+            asset=str(envelope.input.get("asset", "USDC")),
+            network=envelope.input.get("network"),
+            token_contract=envelope.input.get("token_contract"),
+            decimals=int(envelope.input.get("decimals", 6)),
+            domain=str(envelope.input.get("domain", "base.org")),
+            category=str(envelope.input.get("category", "")),
+            wait_for_receipt=bool(envelope.input.get("wait_for_receipt", False)),
+            task_id=task.task_id,
+            trust_attestation=envelope.trust_attestation,
+            approval_id=envelope.input.get("approval_id"),
+            ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
+        )
+
     _register_payment_skills(a2a, service)
     _register_stripe_skills(a2a, service)
+    _register_crypto_skills(a2a, service)

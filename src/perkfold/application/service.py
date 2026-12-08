@@ -10,6 +10,7 @@ from core_auth import MLDSAKeyPair, PublicKeyInput, RevocationStore
 
 from perkfold.application.use_cases.approvals import ApprovalUseCases
 from perkfold.application.use_cases.budget import BudgetUseCases
+from perkfold.application.use_cases.crypto_payments import CryptoPaymentUseCase
 from perkfold.application.use_cases.mpp_sessions import MPPSessionUseCases
 from perkfold.application.use_cases.stripe_payments import StripePaymentUseCase
 from perkfold.application.use_cases.x402_payments import X402PaymentUseCase
@@ -20,6 +21,7 @@ from perkfold.domain.entities import (
     SpendPolicy,
 )
 from perkfold.domain.ports import (
+    CryptoPaymentGateway,
     LedgerPort,
     PerkfoldRepository,
     StripePaymentGateway,
@@ -41,6 +43,8 @@ class PerkfoldService:
         x402_gateway: X402PaymentGateway | None = None,
         stripe_gateway: StripePaymentGateway | None = None,
         stripe_default_cardholder_id: str | None = None,
+        crypto_gateway: CryptoPaymentGateway | None = None,
+        evm_default_network: str = "base-sepolia",
         default_org_id: str = "local",
         revocation_store: RevocationStore | None = None,
         issuer: str = "perkfold-oss",
@@ -77,6 +81,15 @@ class PerkfoldService:
             gateway=stripe_gateway,
             revocation_store=revocation_store,
             default_cardholder_id=stripe_default_cardholder_id,
+        )
+        self._crypto = CryptoPaymentUseCase(
+            ledger=ledger,
+            store=store,
+            budget=self._budget,
+            signing_key=self.signing_key,
+            gateway=crypto_gateway,
+            revocation_store=revocation_store,
+            default_network=evm_default_network,
         )
 
     def upsert_policy(self, policy: SpendPolicy) -> SpendPolicy:
@@ -364,6 +377,43 @@ class PerkfoldService:
 
     def reconcile_stripe_webhook(self, event: dict[str, Any]) -> dict[str, Any]:
         return self._stripe.reconcile_webhook_event(event)
+
+    async def pay_crypto(
+        self,
+        agent_id: str,
+        *,
+        to_address: str,
+        amount: Decimal | int | str,
+        idempotency_key: str,
+        asset: str = "USDC",
+        network: str | None = None,
+        token_contract: str | None = None,
+        decimals: int = 6,
+        domain: str = "base.org",
+        category: str = "",
+        wait_for_receipt: bool = False,
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._crypto.pay_crypto(
+            agent_id,
+            to_address=to_address,
+            amount=amount,
+            idempotency_key=idempotency_key,
+            asset=asset,
+            network=network,
+            token_contract=token_contract,
+            decimals=decimals,
+            domain=domain,
+            category=category,
+            wait_for_receipt=wait_for_receipt,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
 
     def export_transactions_csv(self, agent_id: str | None = None) -> str:
         return self.ledger.export_transactions_csv(agent_id=agent_id)

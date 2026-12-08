@@ -34,7 +34,7 @@ from fastapi import FastAPI
 
 from perkfold._version import __version__
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import ApprovalNotifier, StripePaymentGateway
+from perkfold.domain.ports import ApprovalNotifier, CryptoPaymentGateway, StripePaymentGateway
 from perkfold.infrastructure.config import (
     PerkfoldSettings,
     ensure_parent_dir,
@@ -135,6 +135,14 @@ def create_app(
     stripe_webhook_secret: str | None = None,
     stripe_default_cardholder_id: str | None = None,
     stripe_transport: httpx.AsyncBaseTransport | None = None,
+    crypto_gateway: CryptoPaymentGateway | None = None,
+    evm_rpc_url: str | None = None,
+    evm_private_key: str | None = None,
+    evm_network: str = "base-sepolia",
+    evm_default_asset: str = "USDC",
+    evm_token_contract: str | None = None,
+    evm_chain_id: int | None = None,
+    evm_transport: httpx.AsyncBaseTransport | None = None,
     issuer: str = "perkfold-oss",
     db_pool_min_size: int = 1,
     db_pool_max_size: int = 10,
@@ -162,6 +170,14 @@ def create_app(
         stripe_api_version=stripe_api_version,
         stripe_default_cardholder_id=stripe_default_cardholder_id,
         stripe_transport=stripe_transport,
+        crypto_gateway=crypto_gateway,
+        evm_rpc_url=evm_rpc_url,
+        evm_private_key=evm_private_key,
+        evm_network=evm_network,
+        evm_default_asset=evm_default_asset,
+        evm_token_contract=evm_token_contract,
+        evm_chain_id=evm_chain_id,
+        evm_transport=evm_transport,
         issuer=issuer,
         db_pool_min_size=db_pool_min_size,
         db_pool_max_size=db_pool_max_size,
@@ -274,6 +290,10 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
     signing_pem = _read_optional_pem(settings.signing_key_path)
     signing_key = MLDSAKeyPair.from_private_pem(signing_pem) if signing_pem else None
     trust_public_key = _read_optional_pem(settings.trust_public_key_path)
+    evm_key_from_file = _read_optional_pem(settings.evm_private_key_path)
+    resolved_evm_key = (
+        evm_key_from_file.strip() if evm_key_from_file else settings.evm_private_key
+    )
     revocation_store = create_revocation_store(dsn)
     mcp_verifier, a2a_verifier, require_auth = _build_env_verifiers(
         settings, revocation_store=revocation_store
@@ -307,6 +327,12 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         stripe_api_version=settings.stripe_api_version,
         stripe_webhook_secret=settings.stripe_webhook_secret,
         stripe_default_cardholder_id=settings.stripe_default_cardholder_id,
+        evm_rpc_url=settings.evm_rpc_url,
+        evm_private_key=resolved_evm_key,
+        evm_network=settings.evm_network,
+        evm_default_asset=settings.evm_default_asset,
+        evm_token_contract=settings.evm_token_contract,
+        evm_chain_id=settings.evm_chain_id,
         issuer=settings.issuer,
         db_pool_min_size=settings.db_pool_min_size,
         db_pool_max_size=settings.db_pool_max_size,

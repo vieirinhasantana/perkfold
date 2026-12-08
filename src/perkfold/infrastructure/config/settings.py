@@ -143,6 +143,13 @@ class PerkfoldSettings(BaseModel):
     stripe_webhook_secret: str | None = None
     stripe_default_cardholder_id: str | None = None
     stripe_api_version: str = "2024-06-20"
+    evm_rpc_url: str | None = None
+    evm_private_key: str | None = None
+    evm_private_key_path: str | None = None
+    evm_network: str = "base-sepolia"
+    evm_default_asset: str = "USDC"
+    evm_token_contract: str | None = None
+    evm_chain_id: int | None = Field(default=None, ge=1)
     auth_require: bool = False
     auth_api_keys: list[str] = Field(default_factory=list)
     auth_jwt_public_key_path: str | None = None
@@ -201,6 +208,10 @@ class PerkfoldSettings(BaseModel):
             raise ValueError(
                 "Production mode requires an HTTPS stripe_api_base_url when Stripe is configured."
             )
+        if self.evm_rpc_url and not self.evm_rpc_url.strip().lower().startswith("https://"):
+            raise ValueError(
+                "Production mode requires an HTTPS evm_rpc_url when EVM crypto is configured."
+            )
 
     @classmethod
     def from_env(
@@ -247,6 +258,26 @@ class PerkfoldSettings(BaseModel):
         )
         for field_name, specific_key, fallback_key in stripe_map:
             val = _first_nonempty(raw, specific_key, fallback_key)
+            if val is not None:
+                kwargs[field_name] = val
+
+        evm_map = (
+            ("evm_rpc_url", "PERKFOLD_EVM_RPC_URL", "EVM_RPC_URL"),
+            ("evm_private_key", "PERKFOLD_EVM_PRIVATE_KEY", "EVM_PRIVATE_KEY"),
+            ("evm_private_key_path", "PERKFOLD_EVM_PRIVATE_KEY_PATH", "EVM_PRIVATE_KEY_PATH"),
+            ("evm_network", "PERKFOLD_EVM_NETWORK", "X402_NETWORK"),
+            ("evm_default_asset", "PERKFOLD_EVM_ASSET", "X402_ASSET"),
+        )
+        for field_name, specific_key, fallback_key in evm_map:
+            val = _first_nonempty(raw, specific_key, fallback_key)
+            if val is not None:
+                kwargs[field_name] = val
+
+        for env_key, field_name in (
+            ("PERKFOLD_EVM_TOKEN_CONTRACT", "evm_token_contract"),
+            ("PERKFOLD_EVM_CHAIN_ID", "evm_chain_id"),
+        ):
+            val = _first_nonempty(raw, env_key)
             if val is not None:
                 kwargs[field_name] = val
 

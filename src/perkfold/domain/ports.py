@@ -238,3 +238,56 @@ class StripePaymentGateway(Protocol):
     ) -> StripeVirtualCardResult: ...
 
     async def aclose(self) -> None: ...
+
+
+class CryptoGatewayError(RuntimeError):
+    """Raised when an EVM RPC / x402 crypto settlement call fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        rpc_code: int | None = None,
+        network: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.rpc_code = rpc_code
+        self.network = network
+
+
+@dataclass(slots=True)
+class CryptoTransferResult:
+    """Transport-agnostic result returned by CryptoPaymentGateway."""
+
+    tx_hash: str
+    network: str
+    chain_id: int
+    asset: str
+    token_contract: str
+    from_address: str
+    to_address: str
+    amount_base_units: int
+    nonce: int
+    status: str
+    explorer_url: str | None = None
+
+
+@runtime_checkable
+class CryptoPaymentGateway(Protocol):
+    """Outbound EVM ERC-20 token transfer gateway port."""
+
+    async def transfer_erc20(
+        self,
+        *,
+        to_address: str,
+        amount_base_units: int,
+        asset: str,
+        network: str,
+        idempotency_key: str,
+        token_contract: str | None = None,
+        wait_for_receipt: bool = False,
+    ) -> CryptoTransferResult: ...
+
+    async def aclose(self) -> None: ...

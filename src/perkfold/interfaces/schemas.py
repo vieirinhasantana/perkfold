@@ -105,3 +105,28 @@ class StripeVirtualCardBody(BaseModel):
     @classmethod
     def _normalize_amount(cls, value: Any) -> Decimal:
         return _coerce_decimal_amount(value)
+
+
+class CryptoTransferBody(BaseModel):
+    """Payload for POST /oss/crypto/transfers."""
+
+    agent_id: str
+    to_address: str
+    amount: Decimal
+    idempotency_key: str
+    asset: str = "USDC"
+    network: str | None = None
+    token_contract: str | None = None
+    decimals: int = 6
+    domain: str = "base.org"
+    category: str = ""
+    wait_for_receipt: bool = False
+    task_id: str | None = None
+    trust_attestation: str | None = None
+    approval_id: str | None = None
+    ap2_mandate_jwt: str | None = None
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _normalize_amount(cls, value: Any) -> Decimal:
+        return _coerce_decimal_amount(value)

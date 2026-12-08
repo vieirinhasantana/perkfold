@@ -1,7 +1,7 @@
 # AGENTS.md — `perkfold` Guide for Coding Agents
 
 ## 1. Purpose & Core Consumption
-`perkfold` is the standalone Open Source spend-control, AP2 mandate, x402, and MPP authorization server (`agent-suite-perkfold`). It consumes `agent-suite-oss>=0.2.0` directly from PyPI (`core_auth`, `core_ap2`, `core_ledger`, `core_a2a`, `core_mcp`, `core_x402`).
+`perkfold` is the standalone Open Source spend-control, AP2 mandate, x402, and MPP authorization server (`agent-suite-perkfold`). It consumes `agent-suite-oss>=0.3.3` directly from PyPI (`core_auth`, `core_ap2`, `core_ledger`, `core_a2a`, `core_mcp`, `core_x402`).
 
 ## 2. Clean Architecture Folder Map (`src/perkfold/`)
 Dependencies point strictly **inward**: `interfaces -> application / infrastructure -> domain`.
@@ -13,6 +13,7 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
 - **`application/`** *(use cases orchestrating domain + ports)*
   - `use_cases/budget.py`: `BudgetUseCases` (policy CRUD, kill switch, budget summary, dry-run checks)
   - `use_cases/approvals.py`: `ApprovalUseCases` (reserve budget, human escalation, AP2 mandates, scoped JWT credentials)
+  - `use_cases/crypto_payments.py`: `CryptoPaymentUseCase` (policy/AP2 + atomic reserve + EVM ERC-20 transfers + strict idempotency)
   - `use_cases/mpp_sessions.py`: `MPPSessionUseCases` (open/charge/close streaming micropayment sessions)
   - `use_cases/stripe_payments.py`: `StripePaymentUseCase` (policy/AP2 + atomic reserve + Stripe PaymentIntents/Issuing + webhook reconciliation)
   - `use_cases/x402_payments.py`: `X402PaymentUseCase` (policy + atomic reserve + settle/release around x402 calls)
@@ -21,6 +22,7 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
   - `config/policy_loader.py`: `load_policy_yaml()` (PyYAML parsing)
   - `config/settings.py`: `PerkfoldSettings.from_env()` & zero-dependency `.env` loader
   - `persistence/`: `PerkfoldStore` (SQLite), `PostgresPerkfoldStore`, `PostgresPerkfoldLedger`, and plug-and-play DSN factories (`create_perkfold_store`, `create_perkfold_ledger`)
+  - `gateways/evm_gateway.py`: `HttpxEvmCryptoGateway` (`CryptoPaymentGateway`) for direct ERC-20 transfers; EIP-3009 x402 settlement uses `core_x402.EvmX402Settler` from `agent-suite-oss[crypto]`
   - `gateways/stripe_gateway.py`: `HttpxStripeGateway` implementing `StripePaymentGateway` and `verify_stripe_webhook_signature()`
   - `gateways/x402_gateway.py`: `HttpxX402Gateway` implementing `X402PaymentGateway` via `httpx` + `core_x402.X402Client`
 - **`interfaces/`** *(composition root + delivery)*
@@ -39,7 +41,7 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
 - **New MCP tool, A2A skill, or REST endpoint:** add to `interfaces/mcp_tools.py`, `interfaces/a2a_skills.py`, or `interfaces/http_routes.py`.
 
 ## 4. Non-Negotiable Rules
-1. Keep `agent-suite-oss>=0.2.0` pointed at PyPI in `pyproject.toml` (never add local path dependencies to sibling repos, and never import `huntline` or `classloom`).
+1. Keep `agent-suite-oss>=0.3.3` pointed at PyPI in `pyproject.toml` (never add local path dependencies to sibling repos, and never import `huntline` or `classloom`).
 2. Never put monetary authorization logic inside LLM prompts — `PolicyEngine` must remain deterministic Python.
 3. Preserve URL validation (`http`/`https` only) in `X402PaymentUseCase.pay_x402` and decimal coercion (`Decimal(str(v))`) in `PolicyLimits`.
 4. `tests/unit/test_architecture.py` enforces layer import direction; Ruff enforces `E, W, F, I, N, UP, B, SIM, C90` (`max-complexity = 12`).

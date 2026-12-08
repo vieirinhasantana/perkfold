@@ -14,11 +14,12 @@ from fastapi.responses import PlainTextResponse
 
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import SpendPolicy
-from perkfold.domain.ports import StripeGatewayError
+from perkfold.domain.ports import CryptoGatewayError, StripeGatewayError
 from perkfold.infrastructure.gateways.stripe_gateway import verify_stripe_webhook_signature
 from perkfold.interfaces.schemas import (
     ApprovalDecisionBody,
     ApprovalRequestBody,
+    CryptoTransferBody,
     KillSwitchBody,
     RevocationBody,
     StripePaymentBody,
@@ -32,6 +33,7 @@ _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
     (ValueError, 400),
     (InsufficientBudgetError, 402),
     (StripeGatewayError, 502),
+    (CryptoGatewayError, 502),
     (RuntimeError, 503),
 )
 
@@ -83,6 +85,29 @@ def _register_stripe_routes(router: APIRouter, service: PerkfoldService) -> None
                 spending_limit_interval=body.spending_limit_interval,
                 allowed_categories=body.allowed_categories or None,
                 category=body.category,
+                task_id=body.task_id,
+                trust_attestation=body.trust_attestation,
+                approval_id=body.approval_id,
+                ap2_mandate_jwt=body.ap2_mandate_jwt,
+            )
+        )
+
+
+    @router.post("/crypto/transfers")
+    async def create_crypto_transfer(body: CryptoTransferBody) -> dict[str, Any]:
+        return await _execute_stripe_endpoint(
+            lambda: service.pay_crypto(
+                body.agent_id,
+                to_address=body.to_address,
+                amount=body.amount,
+                idempotency_key=body.idempotency_key,
+                asset=body.asset,
+                network=body.network,
+                token_contract=body.token_contract,
+                decimals=body.decimals,
+                domain=body.domain,
+                category=body.category,
+                wait_for_receipt=body.wait_for_receipt,
                 task_id=body.task_id,
                 trust_attestation=body.trust_attestation,
                 approval_id=body.approval_id,

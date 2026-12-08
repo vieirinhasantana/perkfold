@@ -107,6 +107,42 @@ def _register_stripe_tools(
             ap2_mandate_jwt=ap2_mandate_jwt,
         )
 
+    @mcp.tool()
+    async def perkfold_pay_crypto(
+        to_address: str,
+        amount: str,
+        idempotency_key: str,
+        asset: str = "USDC",
+        network: str | None = None,
+        token_contract: str | None = None,
+        decimals: int = 6,
+        domain: str = "base.org",
+        category: str = "",
+        wait_for_receipt: bool = False,
+        task_id: str | None = None,
+        trust_attestation: str | None = None,
+        approval_id: str | None = None,
+        ap2_mandate_jwt: str | None = None,
+    ) -> dict[str, Any]:
+        """Authorize via PolicyEngine/AP2 and send an ERC-20 crypto transfer (e.g. USDC)."""
+        return await service.pay_crypto(
+            resolve_agent_id(),
+            to_address=to_address,
+            amount=amount,
+            idempotency_key=idempotency_key,
+            asset=asset,
+            network=network,
+            token_contract=token_contract,
+            decimals=decimals,
+            domain=domain,
+            category=category,
+            wait_for_receipt=wait_for_receipt,
+            task_id=task_id,
+            trust_attestation=trust_attestation,
+            approval_id=approval_id,
+            ap2_mandate_jwt=ap2_mandate_jwt,
+        )
+
 
 def register_mcp_tools(
     mcp: DualTransportMCPServer,

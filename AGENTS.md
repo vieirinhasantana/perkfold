@@ -7,8 +7,8 @@
 Dependencies point strictly **inward**: `interfaces -> application / infrastructure -> domain`.
 
 - **`domain/`** *(zero framework/IO imports)*
-  - `entities.py`: `SpendPolicy`, `PolicyLimits`, `PolicyRules`, `PolicyDecision`, `PolicyCheckResult`, `ApprovalRecord`, `MPPSessionRecord`
-  - `ports.py`: `DailySpendReader`, `LedgerPort`, `PerkfoldRepository`, `X402PaymentGateway` (`Protocol`s)
+  - `entities.py`: `SpendPolicy`, `PolicyLimits`, `PolicyRules`, `PolicyDecision`, `PolicyCheckResult`, `ApprovalRecord`, `MPPSessionRecord`, `IdempotencyRecord`, `IdempotencyMismatchError`, `compute_payload_hash`
+  - `ports.py`: `DailySpendReader`, `LedgerPort`, `PerkfoldRepository`, `X402PaymentGateway`, `StripePaymentGateway`, `CryptoPaymentGateway`, `PaymentConnector`, `PaymentConnectorRegistry`, `PaymentRailInfo`, `PaymentRequest`, `PaymentExecutionResult`, `ApprovalNotifier` (`Protocol`s & value objects)
   - `policy_engine.py`: Deterministic `PolicyEngine.evaluate()` executing completely outside the LLM
 - **`application/`** *(use cases orchestrating domain + ports)*
   - `use_cases/budget.py`: `BudgetUseCases` (policy CRUD, kill switch, budget summary, dry-run checks)
@@ -22,12 +22,13 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
   - `config/settings.py`: `PerkfoldSettings.from_env()` & zero-dependency `.env` loader
   - `persistence/`: `PerkfoldStore` (SQLite), `PostgresPerkfoldStore`, `PostgresPerkfoldLedger`, and plug-and-play DSN factories (`create_perkfold_store`, `create_perkfold_ledger`)
   - `connectors/`: `InMemoryConnectorRegistry`, `StripeRailConnector`, `EvmCryptoRailConnector`, `HttpWebhookConnector`, unified `load_connectors_yaml` (`connectors.example.yaml`), and `discover_plugin_connectors` (`perkfold.connectors`)
+  - `gateways/approval_notifier.py`: `A2AApprovalNotifier` (`ApprovalNotifier`) for signed pending-approval webhook delivery
   - `gateways/evm_gateway.py`: `HttpxEvmCryptoGateway` (`CryptoPaymentGateway`) for direct ERC-20 transfers; EIP-3009 x402 settlement uses `core_x402.EvmX402Settler` from `agent-suite-oss[crypto]`
   - `gateways/stripe_gateway.py`: `HttpxStripeGateway` implementing `StripePaymentGateway` and `verify_stripe_webhook_signature()`
   - `gateways/x402_gateway.py`: `HttpxX402Gateway` implementing `X402PaymentGateway` via `httpx` + `core_x402.X402Client`
 - **`interfaces/`** *(composition root + delivery)*
-  - `container.py`: `build_container()` wiring `SQLiteLedger`, `PerkfoldStore`, `HttpxX402Gateway`, and `PerkfoldService`
-  - `schemas.py`: HTTP Pydantic request DTOs (`ApprovalDecisionBody`, `KillSwitchBody`)
+  - `container.py`: `build_container()` wiring SQLite/PostgreSQL persistence factories (`create_perkfold_store`, `create_perkfold_ledger`), `InMemoryConnectorRegistry` (YAML/env/plugins), `EvmX402Settler`, `HttpxX402Gateway`, and `PerkfoldService`
+  - `schemas.py`: HTTP Pydantic request DTOs (`ApprovalDecisionBody`, `KillSwitchBody`, `RevocationBody`, `ApprovalRequestBody`, `UniversalPaymentBody`)
   - `mcp_tools.py`: `register_mcp_tools()`
   - `a2a_skills.py`: `register_a2a_skills()`
   - `http_routes.py`: `build_oss_router()` (`/oss/*` REST endpoints)

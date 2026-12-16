@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS approvals (
     mandate_id TEXT,
     mandate_jwt TEXT,
     idempotency_key TEXT NOT NULL,
+    policy_hash TEXT,
     payload_hash TEXT,
+    context_id TEXT,
     expires_at TEXT,
     task_id TEXT,
     webhook_url TEXT,
@@ -93,6 +95,9 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
     created_at TEXT NOT NULL,
     PRIMARY KEY (agent_id, idempotency_key)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_agent_idempotency
+    ON approvals (agent_id, idempotency_key);
 """
 
 
@@ -117,7 +122,9 @@ class PerkfoldStore:
 
     def _ensure_schema_columns(self) -> None:
         migrations = (
+            ("approvals", "policy_hash", "TEXT"),
             ("approvals", "payload_hash", "TEXT"),
+            ("approvals", "context_id", "TEXT"),
             ("approvals", "expires_at", "TEXT"),
             ("mpp_sessions", "payload_hash", "TEXT"),
         )
@@ -206,7 +213,9 @@ class PerkfoldStore:
             mandate_id=row["mandate_id"],
             mandate_jwt=row["mandate_jwt"],
             idempotency_key=row["idempotency_key"],
+            policy_hash=row["policy_hash"],
             payload_hash=row["payload_hash"],
+            context_id=row["context_id"],
             expires_at=datetime.fromisoformat(row["expires_at"]) if row["expires_at"] else None,
             task_id=row["task_id"],
             webhook_url=row["webhook_url"],
@@ -237,6 +246,86 @@ class PerkfoldStore:
             ).fetchone()
             return self._row_to_approval(row) if row is not None else None
 
+    def get_approval_by_mandate_id(self, mandate_id: str) -> ApprovalRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM approvals WHERE mandate_id = ?", (mandate_id,)
+            ).fetchone()
+            return self._row_to_approval(row) if row is not None else None
+
+    def claim_approval_resolution(self, approval_id: str) -> str | None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT status FROM approvals WHERE id = ?", (approval_id,)
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                prev_status = str(row["status"])
+                if prev_status not in ("pending_human", "expired"):
+                    self._conn.execute("COMMIT")
+                    raise ValueError(f"Approval {approval_id!r} is already {prev_status!r}")
+                self._conn.execute(
+                    "UPDATE approvals SET status = ?, updated_at = ? WHERE id = ?",
+                    ("resolving", now_iso, approval_id),
+                )
+                self._conn.execute("COMMIT")
+                return prev_status
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def release_approval_resolution_claim(
+        self, approval_id: str, restore_status: str
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE approvals SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (restore_status, now_iso, approval_id, "resolving"),
+            )
+
+    def claim_approval_settlement(self, approval_id: str) -> bool:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE approvals
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                ("settling", now_iso, approval_id, "approved"),
+            )
+            return int(cur.rowcount or 0) == 1
+
+    def finalize_approval_settlement(self, approval_id: str) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE approvals
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status IN (?, ?)
+                """,
+                ("settled", now_iso, approval_id, "settling", "approved"),
+            )
+
+    def release_approval_settlement_claim(self, approval_id: str) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE approvals
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                ("approved", now_iso, approval_id, "settling"),
+            )
+
     def save_approval(self, record: ApprovalRecord) -> ApprovalRecord:
         with self._lock:
             self._conn.execute(
@@ -244,14 +333,17 @@ class PerkfoldStore:
                 INSERT INTO approvals (
                     id, agent_id, merchant, domain, category, amount_micros, currency,
                     status, reservation_id, mandate_id, mandate_jwt, idempotency_key,
-                    payload_hash, expires_at, task_id, webhook_url, reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    policy_hash, payload_hash, context_id, expires_at, task_id,
+                    webhook_url, reason, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     reservation_id = excluded.reservation_id,
                     mandate_id = excluded.mandate_id,
                     mandate_jwt = excluded.mandate_jwt,
+                    policy_hash = excluded.policy_hash,
                     payload_hash = excluded.payload_hash,
+                    context_id = excluded.context_id,
                     expires_at = excluded.expires_at,
                     reason = excluded.reason,
                     updated_at = excluded.updated_at
@@ -269,7 +361,9 @@ class PerkfoldStore:
                     record.mandate_id,
                     record.mandate_jwt,
                     record.idempotency_key,
+                    record.policy_hash,
                     record.payload_hash,
+                    record.context_id,
                     _utc_iso(record.expires_at) if record.expires_at else None,
                     record.task_id,
                     record.webhook_url,

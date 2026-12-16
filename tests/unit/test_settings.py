@@ -70,6 +70,7 @@ def test_create_app_from_env_wires_policy_keys_and_gateway(tmp_path: Path) -> No
         "\n".join(
             [
                 "AGENT_SUITE_ORG_ID=org-env-test",
+                "PERKFOLD_ADMIN_SECRET=test-admin-secret",
                 f"PERKFOLD_DB_PATH={db_path}",
                 f"PERKFOLD_POLICY_PATH={policy_file}",
                 f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
@@ -103,6 +104,7 @@ async def test_perkfold_official_domain_base_url_and_issuer(tmp_path: Path) -> N
         "\n".join(
             [
                 f"PERKFOLD_DB_PATH={tmp_path / 'domain.db'}",
+                "PERKFOLD_ADMIN_SECRET=test-admin-secret",
                 f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
                 "PERKFOLD_BASE_URL=https://perkfold.dev",
                 "PERKFOLD_ISSUER=https://perkfold.dev",

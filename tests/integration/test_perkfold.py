@@ -1,5 +1,6 @@
 """Tests for agent-suite-perkfold-oss."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -145,6 +146,43 @@ def test_parallel_approvals_never_exceed_daily_hard_cap() -> None:
     store.close()
 
 
+@pytest.mark.skipif(
+    not os.getenv("PERKFOLD_LIVE_X402_URL"),
+    reason="set PERKFOLD_LIVE_X402_URL to exercise a real x402 endpoint",
+)
+async def test_live_x402_price_and_payee_guard_opt_in() -> None:
+    class _NeverSignSettler:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        async def settle(self, requirement: object) -> object:
+            self.attempts += 1
+            raise AssertionError(f"Signing must never run on denied 402: {requirement}")
+
+    url = os.environ["PERKFOLD_LIVE_X402_URL"]
+    domain = os.environ.get("PERKFOLD_LIVE_X402_DOMAIN", "")
+    policy = load_policy_yaml(
+        SAMPLE_POLICY_YAML.replace("api.huntline.dev", domain)
+        if domain
+        else SAMPLE_POLICY_YAML
+    )
+    never_sign = _NeverSignSettler()
+    app = create_app(
+        policy=policy,
+        x402_settler=never_sign,  # type: ignore[arg-type]
+        admin_secret="test-admin-secret",
+    )
+    service: PerkfoldService = app.state.service
+    try:
+        with pytest.raises(X402PolicyDeniedError):
+            await service.pay_x402(
+                "research-agent-01", url=url, idempotency_key="live-x402-guard"
+            )
+        assert never_sign.attempts == 0
+    finally:
+        await app.state.container.aclose()
+
+
 async def test_perkfold_x402_mpp_kill_switch_and_mcp_a2a() -> None:
     policy = load_policy_yaml(SAMPLE_POLICY_YAML)
     facilitator = InMemoryFacilitator(payer_address="research-agent-01")
@@ -183,6 +221,7 @@ async def test_perkfold_x402_mpp_kill_switch_and_mcp_a2a() -> None:
         policy=policy,
         x402_settler=facilitator,
         x402_transport=httpx.ASGITransport(app=paid_api),
+        admin_secret="test-admin-secret",
     )
     service: PerkfoldService = app.state.service
 
@@ -203,6 +242,14 @@ async def test_perkfold_x402_mpp_kill_switch_and_mcp_a2a() -> None:
             "research-agent-01",
             url="https://api.huntline.dev/too-much",
             idempotency_key="x402-2",
+        )
+
+    # 2b. x402 on a domain outside allowed_domains is denied before signing
+    with pytest.raises(X402PolicyDeniedError):
+        await service.pay_x402(
+            "research-agent-01",
+            url="https://evil.example/cheap",
+            idempotency_key="x402-evil-domain",
         )
 
     with pytest.raises(ValueError, match="Unsupported x402 target URL"):
@@ -260,7 +307,11 @@ async def test_perkfold_x402_mpp_kill_switch_and_mcp_a2a() -> None:
         budget = mcp_resp.json()["result"]["structuredContent"]
         assert budget["settled_micros"] == to_micros("22.50")
 
-        csv_resp = await client.get("/oss/transactions/export.csv?agent_id=research-agent-01")
+        admin_headers = {"Authorization": "Bearer test-admin-secret"}
+        csv_resp = await client.get(
+            "/oss/transactions/export.csv?agent_id=research-agent-01",
+            headers=admin_headers,
+        )
         assert csv_resp.status_code == 200
         assert "x402" in csv_resp.text
         assert "mpp" in csv_resp.text
@@ -289,6 +340,7 @@ async def test_perkfold_x402_mpp_kill_switch_and_mcp_a2a() -> None:
             await client.post(
                 f"/oss/approvals/{approval_id}/decision",
                 json={"approved": True, "reason": "ok"},
+                headers=admin_headers,
             )
         ).json()
         assert decided["status"] == "approved"
@@ -314,7 +366,7 @@ async def test_concurrent_async_a2a_mcp_and_http_respect_daily_cap() -> None:
     import asyncio
 
     policy = load_policy_yaml(SAMPLE_POLICY_YAML)
-    app = create_app(policy=policy)
+    app = create_app(policy=policy, admin_secret="test-admin-secret")
     service: PerkfoldService = app.state.service
 
     mcp_headers = {
@@ -359,7 +411,12 @@ async def test_concurrent_async_a2a_mcp_and_http_respect_daily_cap() -> None:
                 },
             )
         )
-        tasks.append(client.get("/oss/transactions/export.csv?agent_id=research-agent-01"))
+        tasks.append(
+            client.get(
+                "/oss/transactions/export.csv?agent_id=research-agent-01",
+                headers={"Authorization": "Bearer test-admin-secret"},
+            )
+        )
 
         responses = await asyncio.gather(*tasks)
         assert service.get_budget("research-agent-01")["pending_micros"] == to_micros("240.00")

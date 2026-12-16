@@ -23,6 +23,13 @@ class ApprovalDecisionBody(BaseModel):
     reason: str | None = None
 
 
+class AdminDecisionBody(BaseModel):
+    """Payload for POST /admin/approve and POST /admin/deny."""
+
+    approval_id: str
+    reason: str | None = None
+
+
 class KillSwitchBody(BaseModel):
     """Payload for POST /oss/kill-switch."""
 
@@ -48,6 +55,9 @@ class ApprovalRequestBody(BaseModel):
     idempotency_key: str
     category: str = ""
     task_id: str | None = None
+    context_id: str | None = None
+    allow_repeat: bool = False
+    request_nonce: str | None = None
     trust_attestation: str | None = None
     webhook_url: str | None = None
     parent_mandate_jwt: str | None = None
@@ -72,6 +82,9 @@ class UniversalPaymentBody(BaseModel):
     description: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     task_id: str | None = None
+    context_id: str | None = None
+    allow_repeat: bool = False
+    request_nonce: str | None = None
     trust_attestation: str | None = None
     approval_id: str | None = None
     ap2_mandate_jwt: str | None = None

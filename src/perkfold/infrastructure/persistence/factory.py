@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core_ledger import SQLiteLedger
-
 from perkfold.domain.ports import LedgerPort, PerkfoldRepository
 from perkfold.infrastructure.persistence.postgres_connection import (
     is_postgres_dsn,
@@ -13,6 +11,7 @@ from perkfold.infrastructure.persistence.postgres_connection import (
 )
 from perkfold.infrastructure.persistence.postgres_ledger import PostgresPerkfoldLedger
 from perkfold.infrastructure.persistence.postgres_store import PostgresPerkfoldStore
+from perkfold.infrastructure.persistence.sqlite_ledger import PerkfoldSQLiteLedger
 from perkfold.infrastructure.persistence.sqlite_store import PerkfoldStore
 
 
@@ -41,4 +40,4 @@ def create_perkfold_ledger(
         return PostgresPerkfoldLedger(
             str(dsn), pool_min_size=pool_min_size, pool_max_size=pool_max_size
         )
-    return SQLiteLedger(normalize_sqlite_path(dsn))
+    return PerkfoldSQLiteLedger(normalize_sqlite_path(dsn))

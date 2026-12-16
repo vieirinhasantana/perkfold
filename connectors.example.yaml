@@ -8,6 +8,8 @@ connectors:
     secret_key_env: PERKFOLD_STRIPE_SECRET_KEY
     api_base_url_env: PERKFOLD_STRIPE_API_BASE_URL
     cardholder_id_env: PERKFOLD_STRIPE_CARDHOLDER_ID
+    payment_method_env: PERKFOLD_STRIPE_PAYMENT_METHOD
+    customer_env: PERKFOLD_STRIPE_CUSTOMER_ID
 
   - name: evm_crypto
     type: evm_crypto

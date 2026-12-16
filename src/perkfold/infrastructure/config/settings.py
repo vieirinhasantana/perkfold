@@ -9,6 +9,92 @@ from typing import Self
 
 from pydantic import BaseModel, Field
 
+FORBIDDEN_AGENT_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PERKFOLD_ADMIN_SECRET",
+        "PERKFOLD_SIGNING_KEY_PATH",
+        "DATABASE_URL",
+        "PERKFOLD_DATABASE_URL",
+        "PERKFOLD_CONNECTORS_PATH",
+        "PERKFOLD_WEBHOOK_HMAC_SECRET",
+        "AGENT_SUITE_WEBHOOK_HMAC_SECRET",
+        "PERKFOLD_EVM_PRIVATE_KEY",
+        "PERKFOLD_EVM_PRIVATE_KEY_PATH",
+        "EVM_PRIVATE_KEY",
+        "EVM_PRIVATE_KEY_PATH",
+        "WALLET_PRIVATE_KEY",
+        "PRIVATE_KEY",
+        "MNEMONIC",
+        "SEED_PHRASE",
+        "X402_FACILITATOR_API_KEY",
+        "PERKFOLD_STRIPE_SECRET_KEY",
+        "STRIPE_SECRET_KEY",
+        "PERKFOLD_STRIPE_WEBHOOK_SECRET",
+        "STRIPE_WEBHOOK_SECRET",
+        "PERKFOLD_STRIPE_CARDHOLDER_ID",
+        "STRIPE_ISSUING_CARDHOLDER_ID",
+        "PERKFOLD_STRIPE_PAYMENT_METHOD",
+        "STRIPE_PAYMENT_METHOD_ID",
+        "PERKFOLD_STRIPE_CUSTOMER_ID",
+        "STRIPE_CUSTOMER_ID",
+        "CARD_TOKEN",
+        "CARD_NUMBER",
+        "CARD_PAN",
+        "CARD_CVC",
+        "CARD_CVV",
+        "PAYMENT_METHOD_TOKEN",
+    }
+)
+
+_FORBIDDEN_CREDENTIAL_PREFIXES: tuple[str, ...] = (
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "whsec_",
+    "pm_",
+    "tok_",
+    "card_",
+)
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _looks_like_leaked_payment_credential(value: str) -> str | None:
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if stripped.startswith(_FORBIDDEN_CREDENTIAL_PREFIXES):
+        return "Stripe key or card token prefix"
+    if "-----BEGIN " in stripped and "PRIVATE KEY" in stripped:
+        return "PEM private key"
+    if (
+        len(stripped) == 66
+        and stripped.startswith(("0x", "0X"))
+        and all(ch in _HEX_CHARS for ch in stripped[2:])
+    ):
+        return "EVM hex private key"
+    return None
+
+
+def validate_agent_runtime_env(
+    env_file: str | Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Fail closed if an agent runtime .env contains wallet, card, or admin credentials."""
+    merged = load_dotenv_file(env_file)
+    if environ is not None:
+        merged.update({k: v for k, v in environ.items() if v is not None})
+    for key, val in merged.items():
+        if key.strip().upper() in FORBIDDEN_AGENT_ENV_KEYS:
+            raise ValueError(
+                f"Agent runtime environment must not contain {key!r}; keep payment, "
+                "wallet, and admin credentials strictly in the Perkfold server environment."
+            )
+        reason = _looks_like_leaked_payment_credential(val)
+        if reason is not None:
+            raise ValueError(f"Agent runtime variable {key!r} contains a forbidden {reason}.")
+
 
 def load_dotenv_file(path: str | Path | None) -> dict[str, str]:
     """Parse a .env file into a key-value dict without mutating process globals."""
@@ -142,6 +228,8 @@ class PerkfoldSettings(BaseModel):
     stripe_api_base_url: str = "https://api.stripe.com"
     stripe_webhook_secret: str | None = None
     stripe_default_cardholder_id: str | None = None
+    stripe_default_payment_method: str | None = None
+    stripe_default_customer: str | None = None
     stripe_api_version: str = "2024-06-20"
     evm_rpc_url: str | None = None
     evm_private_key: str | None = None
@@ -154,6 +242,7 @@ class PerkfoldSettings(BaseModel):
     load_connector_plugins: bool = True
     auth_require: bool = False
     auth_api_keys: list[str] = Field(default_factory=list)
+    admin_secret: str | None = None
     auth_jwt_public_key_path: str | None = None
     auth_jwt_issuer: str | None = None
     auth_jwt_audience: str | None = None
@@ -176,18 +265,7 @@ class PerkfoldSettings(BaseModel):
         """Return explicit database_url (PostgreSQL/SQLite URI) or fallback db_path."""
         return self.database_url or self.db_path
 
-    def validate_runtime_security(self) -> None:
-        """Validate fail-closed runtime and production configuration requirements."""
-        if self.db_pool_max_size < self.db_pool_min_size:
-            raise ValueError("db_pool_max_size must be >= db_pool_min_size")
-        has_auth = bool(self.auth_api_keys or self.auth_jwt_public_key_path or self.api_key)
-        if self.auth_require and not has_auth:
-            raise ValueError(
-                "Authentication is required (PERKFOLD_REQUIRE_AUTH=true), "
-                "but no API keys or JWT public key path are configured."
-            )
-        if self.environment.strip().lower() not in {"production", "prod"}:
-            return
+    def _validate_production_security(self, *, has_auth: bool) -> None:
         if not (self.auth_require or has_auth):
             raise ValueError(
                 "Production mode requires authentication "
@@ -214,6 +292,37 @@ class PerkfoldSettings(BaseModel):
             raise ValueError(
                 "Production mode requires an HTTPS evm_rpc_url when EVM crypto is configured."
             )
+
+    def _validate_admin_secret(self) -> None:
+        admin_secret = (self.admin_secret or "").strip()
+        if not admin_secret:
+            raise ValueError(
+                "PERKFOLD_ADMIN_SECRET is required on boot so control-plane routes "
+                "(/admin/approve, /admin/deny, /admin/policy, /admin/kill-switch) "
+                "are never served unauthenticated."
+            )
+        agent_keys = {k.strip() for k in self.auth_api_keys if k.strip()}
+        if self.api_key and self.api_key.strip():
+            agent_keys.add(self.api_key.strip())
+        if admin_secret in agent_keys:
+            raise ValueError(
+                "PERKFOLD_ADMIN_SECRET must be distinct from agent runtime credentials "
+                "(AGENT_SUITE_API_KEY / PERKFOLD_AUTH_API_KEYS)."
+            )
+
+    def validate_runtime_security(self) -> None:
+        """Validate fail-closed runtime and production configuration requirements."""
+        if self.db_pool_max_size < self.db_pool_min_size:
+            raise ValueError("db_pool_max_size must be >= db_pool_min_size")
+        has_auth = bool(self.auth_api_keys or self.auth_jwt_public_key_path or self.api_key)
+        if self.auth_require and not has_auth:
+            raise ValueError(
+                "Authentication is required (PERKFOLD_REQUIRE_AUTH=true), "
+                "but no API keys or JWT public key path are configured."
+            )
+        if self.environment.strip().lower() in {"production", "prod"}:
+            self._validate_production_security(has_auth=has_auth)
+        self._validate_admin_secret()
 
     @classmethod
     def from_env(
@@ -256,6 +365,16 @@ class PerkfoldSettings(BaseModel):
                 "PERKFOLD_STRIPE_CARDHOLDER_ID",
                 "STRIPE_ISSUING_CARDHOLDER_ID",
             ),
+            (
+                "stripe_default_payment_method",
+                "PERKFOLD_STRIPE_PAYMENT_METHOD",
+                "STRIPE_PAYMENT_METHOD_ID",
+            ),
+            (
+                "stripe_default_customer",
+                "PERKFOLD_STRIPE_CUSTOMER_ID",
+                "STRIPE_CUSTOMER_ID",
+            ),
             ("stripe_api_version", "PERKFOLD_STRIPE_API_VERSION", "STRIPE_API_VERSION"),
         )
         for field_name, specific_key, fallback_key in stripe_map:
@@ -276,6 +395,7 @@ class PerkfoldSettings(BaseModel):
                 kwargs[field_name] = val
 
         for env_key, field_name in (
+            ("PERKFOLD_ADMIN_SECRET", "admin_secret"),
             ("PERKFOLD_EVM_TOKEN_CONTRACT", "evm_token_contract"),
             ("PERKFOLD_EVM_CHAIN_ID", "evm_chain_id"),
             ("PERKFOLD_CONNECTORS_PATH", "connectors_config_path"),

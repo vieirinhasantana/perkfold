@@ -54,6 +54,9 @@ def _register_universal_tools(
         description: str | None = None,
         params: dict[str, Any] | None = None,
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
@@ -71,6 +74,9 @@ def _register_universal_tools(
             description=description,
             params=params,
             task_id=task_id,
+            context_id=context_id,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
@@ -167,6 +173,9 @@ def register_mcp_tools(
         idempotency_key: str,
         category: str = "",
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
         parent_mandate_jwt: str | None = None,
         webhook_url: str | None = None,
@@ -184,6 +193,9 @@ def register_mcp_tools(
             idempotency_key=idempotency_key,
             category=category,
             task_id=task_id,
+            context_id=context_id,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             trust_attestation=trust_attestation,
             webhook_url=target_hook,
             parent_mandate_jwt=parent_mandate_jwt,
@@ -221,7 +233,11 @@ def register_mcp_tools(
         domain: str | None = None,
         category: str = "",
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
         """Call an x402-protected HTTP endpoint after PolicyEngine authorization."""
         return await service.pay_x402(
@@ -233,7 +249,11 @@ def register_mcp_tools(
             domain=domain,
             category=category,
             task_id=task_id,
+            context_id=context_id,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             trust_attestation=trust_attestation,
+            approval_id=approval_id,
         )
 
     @mcp.tool()

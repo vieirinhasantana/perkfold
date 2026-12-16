@@ -34,6 +34,7 @@ async def test_live_postgres_perkfold_end_to_end(tmp_path: Path) -> None:
                 f"PERKFOLD_DATABASE_URL={_PG_DSN}",
                 "PERKFOLD_REQUIRE_AUTH=true",
                 "PERKFOLD_AUTH_API_KEYS=pg-ops-key",
+                "PERKFOLD_ADMIN_SECRET=pg-admin-secret",
                 f"PERKFOLD_AUTH_JWT_PUBLIC_KEY_PATH={pub_pem}",
                 "PERKFOLD_AUTH_JWT_ISSUER=https://pg.perkfold.local",
             ]
@@ -69,7 +70,7 @@ async def test_live_postgres_perkfold_end_to_end(tmp_path: Path) -> None:
 
         rev_resp = await client.post(
             "/oss/revocations",
-            headers={"X-API-Key": "pg-ops-key"},
+            headers={"Authorization": "Bearer pg-admin-secret"},
             json={"item_id": "pg-jti-1", "reason": "pg-test"},
         )
         assert rev_resp.status_code == 200

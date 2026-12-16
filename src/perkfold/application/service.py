@@ -163,6 +163,9 @@ class PerkfoldService:
         idempotency_key: str,
         category: str = "",
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
         webhook_url: str | None = None,
         parent_mandate_jwt: str | None = None,
@@ -177,6 +180,9 @@ class PerkfoldService:
             idempotency_key=idempotency_key,
             category=category,
             task_id=task_id,
+            context_id=context_id,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             trust_attestation=trust_attestation,
             webhook_url=webhook_url,
             parent_mandate_jwt=parent_mandate_jwt,
@@ -190,7 +196,7 @@ class PerkfoldService:
         status: str | None = None,
         now: datetime | None = None,
     ) -> list[ApprovalRecord]:
-        self.store.expire_stale_approvals(now=now)
+        self.expire_pending_reservations(now=now)
         return self.store.list_approvals(agent_id=agent_id, status=status)
 
     def expire_pending_reservations(self, *, now: datetime | None = None) -> int:
@@ -243,8 +249,12 @@ class PerkfoldService:
         domain: str | None = None,
         category: str = "",
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
         transport: Any = None,
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
         return await self._x402.pay_x402(
             agent_id,
@@ -255,8 +265,12 @@ class PerkfoldService:
             domain=domain,
             category=category,
             task_id=task_id,
+            context_id=context_id,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             trust_attestation=trust_attestation,
             transport=transport,
+            approval_id=approval_id,
         )
 
     def open_mpp_session(
@@ -310,6 +324,9 @@ class PerkfoldService:
         description: str | None = None,
         params: dict[str, Any] | None = None,
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
@@ -327,6 +344,9 @@ class PerkfoldService:
             description=description,
             params=params,
             task_id=task_id,
+            context_id=context_id,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,

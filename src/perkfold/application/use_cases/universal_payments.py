@@ -13,14 +13,22 @@ from core_ap2 import MandateType, verify_mandate
 from core_auth import MLDSAKeyPair, RevocationStore
 from core_ledger import InvalidReservationStateError, to_micros
 
-from perkfold.application.use_cases.budget import BudgetUseCases
+from perkfold.application.idempotency_locks import (
+    KeyedAsyncLock,
+    reserve_with_payload_hash,
+    settle_with_payload_hash,
+)
+from perkfold.application.use_cases.budget import BudgetUseCases, expire_stale_holds
 from perkfold.domain.entities import (
     ApprovalRecord,
     IdempotencyMismatchError,
     IdempotencyRecord,
+    PolicyChangedReapprovalRequiredError,
     PolicyDecision,
     SpendPolicy,
+    compute_ledger_payload_hash,
     compute_payload_hash,
+    compute_policy_hash,
 )
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import (
@@ -43,6 +51,8 @@ class _UniversalReservationContext:
     mandate_id: str | None
     mandate_hash: str | None
     release_on_error: bool
+    policy_hash: str = ""
+    approval_id: str | None = None
 
 
 class UniversalPaymentUseCase:
@@ -64,6 +74,7 @@ class UniversalPaymentUseCase:
         self._signing_key = signing_key
         self._registry = registry
         self._revocation_store = revocation_store
+        self._flight_locks = KeyedAsyncLock()
 
     def list_rails(self) -> list[dict[str, Any]]:
         """List all registered payment rails/connectors."""
@@ -101,20 +112,60 @@ class UniversalPaymentUseCase:
             raise KeyError(f"Approval {approval_id!r} not found")
         if record.agent_id != agent_id:
             raise PermissionError("Approval belongs to a different agent")
-        if record.status != PolicyDecision.APPROVED.value:
+        if record.status not in (PolicyDecision.APPROVED.value, "settled"):
             raise PermissionError(f"Approval status is {record.status!r}")
         return record
+
+    def _assert_payment_matches_approval(
+        self,
+        approval: ApprovalRecord,
+        *,
+        current_policy_hash: str,
+        amount_micros: int,
+        currency: str,
+        recipient: str,
+        domain: str,
+    ) -> None:
+        if approval.reservation_id is None:
+            raise PermissionError("Approved reservation is missing")
+        if approval.policy_hash and approval.policy_hash != current_policy_hash:
+            with contextlib.suppress(Exception):
+                self._ledger.release(approval.reservation_id)
+            approval.status = PolicyDecision.DENIED.value
+            approval.reason = (
+                "POLICY_CHANGED_REAPPROVAL_REQUIRED: Active policy changed before payment"
+            )
+            approval.updated_at = datetime.now(UTC)
+            self._store.save_approval(approval)
+            raise PolicyChangedReapprovalRequiredError(approval.reason)
+        if amount_micros != approval.amount_micros:
+            raise PermissionError("Payment amount does not match approved reservation")
+        if currency != approval.currency.upper():
+            raise PermissionError("Payment currency does not match approved reservation")
+        if recipient != approval.merchant:
+            raise PermissionError("Payment payee does not match approved reservation")
+        if domain.strip().lower() != approval.domain.strip().lower():
+            raise PermissionError("Payment domain does not match approved reservation")
+        expected_hash = compute_payload_hash(
+            agent_id=approval.agent_id,
+            merchant=approval.merchant,
+            domain=approval.domain,
+            amount_micros=approval.amount_micros,
+            currency=approval.currency,
+            protocol="approval",
+            policy_hash=approval.policy_hash or "",
+        )
+        if approval.payload_hash is not None and approval.payload_hash != expected_hash:
+            raise PermissionError("Approval payload_hash does not match approved reservation")
 
     def _authorize_with_mandate(
         self,
         policy: SpendPolicy,
         *,
-        norm_rail: str,
         amount_micros: int,
         currency: str,
         recipient: str,
-        idempotency_key: str,
-        task_id: str | None,
+        domain: str,
         approval_id: str | None,
         ap2_mandate_jwt: str | None,
     ) -> _UniversalReservationContext:
@@ -122,6 +173,10 @@ class UniversalPaymentUseCase:
         mandate_token = ap2_mandate_jwt
         if approval_id is not None:
             resolved_approval = self._resolve_approved_record(policy.agent_id, approval_id)
+            if ap2_mandate_jwt is not None and ap2_mandate_jwt != resolved_approval.mandate_jwt:
+                raise PermissionError(
+                    "Provided ap2_mandate_jwt does not match approved reservation"
+                )
             mandate_token = resolved_approval.mandate_jwt
         if not mandate_token:
             raise ValueError("Provide approval_id or ap2_mandate_jwt")
@@ -137,53 +192,46 @@ class UniversalPaymentUseCase:
             mandate.mandate_id
         ):
             raise PermissionError("Mandate has been revoked")
-        if mandate.currency.upper() != currency:
-            raise PermissionError(
-                f"Currency mismatch: mandate allows {mandate.currency}, got {currency}"
-            )
-        if amount_micros > mandate.max_amount_micros:
-            raise PermissionError("Requested amount exceeds approved AP2 mandate max_amount")
+        if resolved_approval is None:
+            resolved_approval = self._store.get_approval_by_mandate_id(mandate.mandate_id)
+            if resolved_approval is None:
+                raise PermissionError("Payment mandate is not bound to an approved reservation")
+            if resolved_approval.agent_id != policy.agent_id:
+                raise PermissionError("Approval belongs to a different agent")
+            if resolved_approval.status not in (PolicyDecision.APPROVED.value, "settled"):
+                raise PermissionError(f"Approval status is {resolved_approval.status!r}")
 
-        mandate_hash = mandate.mandate_hash()
-        if resolved_approval is not None and resolved_approval.reservation_id is not None:
-            return _UniversalReservationContext(
-                reservation_id=resolved_approval.reservation_id,
-                amount_micros=amount_micros,
-                currency=currency,
-                recipient=recipient,
-                mandate_id=mandate.mandate_id,
-                mandate_hash=mandate_hash,
-                release_on_error=False,
-            )
-
-        now_dt = datetime.now(UTC)
-        res = self._ledger.reserve(
-            agent_id=policy.agent_id,
+        current_policy_hash = compute_policy_hash(policy)
+        self._assert_payment_matches_approval(
+            resolved_approval,
+            current_policy_hash=current_policy_hash,
             amount_micros=amount_micros,
             currency=currency,
-            idempotency_key=f"{policy.agent_id}:rail:{norm_rail}:{idempotency_key}",
-            daily_hard_cap_micros=policy.limits.daily_hard_cap_micros(),
-            task_id=task_id,
-            merchant=recipient,
-            mandate_hash=mandate_hash,
-            expires_at=now_dt + timedelta(seconds=policy.reservation_ttl_seconds),
-            now=now_dt,
+            recipient=recipient,
+            domain=domain,
         )
+        if not self._store.claim_approval_settlement(resolved_approval.id):
+            raise PermissionError(f"Approval {resolved_approval.id!r} has already been settled")
+        assert resolved_approval.reservation_id is not None
         return _UniversalReservationContext(
-            reservation_id=res.id,
+            reservation_id=resolved_approval.reservation_id,
             amount_micros=amount_micros,
             currency=currency,
             recipient=recipient,
             mandate_id=mandate.mandate_id,
-            mandate_hash=mandate_hash,
-            release_on_error=True,
+            mandate_hash=mandate.mandate_hash(),
+            release_on_error=False,
+            policy_hash=resolved_approval.policy_hash or current_policy_hash,
+            approval_id=resolved_approval.id,
         )
 
     def _authorize_direct(
         self,
         policy: SpendPolicy,
         *,
-        norm_rail: str,
+        policy_hash: str,
+        protocol: str,
+        ledger_payload_hash: str,
         amount_micros: int,
         currency: str,
         recipient: str,
@@ -191,6 +239,9 @@ class UniversalPaymentUseCase:
         category: str,
         idempotency_key: str,
         task_id: str | None,
+        context_id: str | None,
+        allow_repeat: bool,
+        request_nonce: str | None,
         trust_attestation: str | None,
     ) -> _UniversalReservationContext:
         now_dt = datetime.now(UTC)
@@ -209,12 +260,21 @@ class UniversalPaymentUseCase:
             raise PermissionError(
                 f"Payment blocked ({check.decision.value}): {check.reason}"
             )
-        res = self._ledger.reserve(
+        res = reserve_with_payload_hash(
+            self._ledger,
             agent_id=policy.agent_id,
             amount_micros=amount_micros,
             currency=currency,
-            idempotency_key=f"{policy.agent_id}:rail:{norm_rail}:{idempotency_key}",
+            idempotency_key=idempotency_key,
             daily_hard_cap_micros=policy.limits.daily_hard_cap_micros(),
+            protocol=protocol,
+            payload_hash=ledger_payload_hash,
+            policy_hash=policy_hash,
+            payee=recipient,
+            context_id=context_id if context_id is not None else task_id,
+            duplicate_intent_window_seconds=policy.duplicate_intent_window_seconds,
+            allow_repeat=allow_repeat,
+            request_nonce=request_nonce,
             task_id=task_id,
             merchant=recipient,
             expires_at=now_dt + timedelta(seconds=policy.reservation_ttl_seconds),
@@ -228,6 +288,7 @@ class UniversalPaymentUseCase:
             mandate_id=None,
             mandate_hash=None,
             release_on_error=True,
+            policy_hash=policy_hash,
         )
 
     def _prepare_payment(
@@ -243,6 +304,9 @@ class UniversalPaymentUseCase:
         category: str,
         idempotency_key: str,
         task_id: str | None,
+        context_id: str | None,
+        allow_repeat: bool,
+        request_nonce: str | None,
         trust_attestation: str | None,
         approval_id: str | None,
         ap2_mandate_jwt: str | None,
@@ -250,21 +314,32 @@ class UniversalPaymentUseCase:
         clean_recipient = recipient.strip()
         if not clean_recipient:
             raise ValueError("Payment recipient must be non-empty")
-        self._store.expire_stale_approvals()
+        expire_stale_holds(self._store, self._ledger)
         amount_micros = to_micros(amount)
         if amount_micros <= 0:
             raise ValueError("Payment amount must be positive")
 
+        policy = self._budget.get_policy(agent_id)
+        policy_hash = compute_policy_hash(policy)
         protocol = f"rail:{norm_rail}:{mode}" if mode else f"rail:{norm_rail}"
         payload_hash = compute_payload_hash(
+            agent_id=agent_id,
             merchant=clean_recipient,
             domain=domain,
             amount_micros=amount_micros,
             currency=norm_currency,
             protocol=protocol,
+            policy_hash=policy_hash,
         )
-        scoped_key = f"rail:{norm_rail}:{idempotency_key}"
-        existing = self._store.get_idempotency_record(agent_id, scoped_key)
+        ledger_hash = compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=clean_recipient,
+            protocol=protocol,
+            policy_hash=policy_hash,
+        )
+        existing = self._store.get_idempotency_record(agent_id, idempotency_key)
         if existing is not None:
             if existing.payload_hash != payload_hash:
                 raise IdempotencyMismatchError(
@@ -273,25 +348,24 @@ class UniversalPaymentUseCase:
                 )
             return None, existing.response, payload_hash
 
-        policy = self._budget.get_policy(agent_id)
         if policy.kill_switch:
             raise PermissionError("Kill switch is active")
         if approval_id is not None or ap2_mandate_jwt is not None:
             ctx = self._authorize_with_mandate(
                 policy,
-                norm_rail=norm_rail,
                 amount_micros=amount_micros,
                 currency=norm_currency,
                 recipient=clean_recipient,
-                idempotency_key=idempotency_key,
-                task_id=task_id,
+                domain=domain,
                 approval_id=approval_id,
                 ap2_mandate_jwt=ap2_mandate_jwt,
             )
         else:
             ctx = self._authorize_direct(
                 policy,
-                norm_rail=norm_rail,
+                policy_hash=policy_hash,
+                protocol=protocol,
+                ledger_payload_hash=ledger_hash,
                 amount_micros=amount_micros,
                 currency=norm_currency,
                 recipient=clean_recipient,
@@ -299,6 +373,9 @@ class UniversalPaymentUseCase:
                 category=category,
                 idempotency_key=idempotency_key,
                 task_id=task_id,
+                context_id=context_id,
+                allow_repeat=allow_repeat,
+                request_nonce=request_nonce,
                 trust_attestation=trust_attestation,
             )
         return ctx, None, payload_hash
@@ -314,9 +391,12 @@ class UniversalPaymentUseCase:
         receipt_url: str | None,
         actual_amount_micros: int,
         metadata: dict[str, Any],
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[str | None, str | None]:
         try:
-            _, tx, receipt = self._ledger.settle(
+            _, tx, receipt = settle_with_payload_hash(
+                self._ledger,
                 reservation_id,
                 protocol=protocol,
                 merchant=merchant,
@@ -325,6 +405,8 @@ class UniversalPaymentUseCase:
                 receipt_url=receipt_url,
                 actual_amount_micros=actual_amount_micros,
                 metadata=metadata,
+                idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
             )
             return tx.id, receipt.receipt_hash
         except InvalidReservationStateError as exc:
@@ -339,8 +421,9 @@ class UniversalPaymentUseCase:
         result: PaymentExecutionResult,
         *,
         norm_rail: str,
-        scoped_key: str,
+        idempotency_key: str,
         payload_hash: str,
+        ledger_payload_hash: str,
     ) -> dict[str, Any]:
         protocol = f"rail:{norm_rail}"
         tx_id: str | None = None
@@ -360,7 +443,11 @@ class UniversalPaymentUseCase:
                     "status": result.status,
                     **result.metadata,
                 },
+                idempotency_key=idempotency_key,
+                payload_hash=ledger_payload_hash,
             )
+        if ctx.approval_id is not None:
+            self._store.finalize_approval_settlement(ctx.approval_id)
 
         response: dict[str, Any] = {
             "agent_id": agent_id,
@@ -380,7 +467,7 @@ class UniversalPaymentUseCase:
         self._store.save_idempotency_record(
             IdempotencyRecord(
                 agent_id=agent_id,
-                idempotency_key=scoped_key,
+                idempotency_key=idempotency_key,
                 protocol=protocol,
                 payload_hash=payload_hash,
                 response=response,
@@ -403,6 +490,9 @@ class UniversalPaymentUseCase:
         description: str | None = None,
         params: dict[str, Any] | None = None,
         task_id: str | None = None,
+        context_id: str | None = None,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
@@ -410,55 +500,72 @@ class UniversalPaymentUseCase:
         """Authorize via PolicyEngine/AP2 and settle through any registered PaymentConnector."""
         connector, norm_rail, norm_currency = self._require_connector(rail, currency)
         mode = str((params or {}).get("mode") or "").strip().lower()
-        ctx, cached, payload_hash = await asyncio.to_thread(
-            self._prepare_payment,
-            agent_id,
-            norm_rail=norm_rail,
-            mode=mode,
-            amount=amount,
-            norm_currency=norm_currency,
-            recipient=recipient,
-            domain=domain,
-            category=category,
-            idempotency_key=idempotency_key,
-            task_id=task_id,
-            trust_attestation=trust_attestation,
-            approval_id=approval_id,
-            ap2_mandate_jwt=ap2_mandate_jwt,
-        )
-        if cached is not None:
-            return cached
-        assert ctx is not None
-        scoped_key = f"rail:{norm_rail}:{idempotency_key}"
-        req = PaymentRequest(
-            rail=norm_rail,
-            agent_id=agent_id,
-            amount_micros=ctx.amount_micros,
-            currency=norm_currency,
-            recipient=ctx.recipient,
-            domain=domain,
-            idempotency_key=f"perkfold:{agent_id}:{scoped_key}",
-            category=category,
-            description=description,
-            reservation_id=ctx.reservation_id,
-            params=dict(params or {}),
-        )
-        try:
-            result = await connector.execute(req)
-        except Exception:
-            if ctx.release_on_error:
-                await asyncio.to_thread(self._ledger.release, ctx.reservation_id)
-            raise
+        async with self._flight_locks.hold(f"{agent_id}:{idempotency_key}"):
+            ctx, cached, payload_hash = await asyncio.to_thread(
+                self._prepare_payment,
+                agent_id,
+                norm_rail=norm_rail,
+                mode=mode,
+                amount=amount,
+                norm_currency=norm_currency,
+                recipient=recipient,
+                domain=domain,
+                category=category,
+                idempotency_key=idempotency_key,
+                task_id=task_id,
+                context_id=context_id,
+                allow_repeat=allow_repeat,
+                request_nonce=request_nonce,
+                trust_attestation=trust_attestation,
+                approval_id=approval_id,
+                ap2_mandate_jwt=ap2_mandate_jwt,
+            )
+            if cached is not None:
+                return cached
+            assert ctx is not None
+            protocol = f"rail:{norm_rail}:{mode}" if mode else f"rail:{norm_rail}"
+            ledger_hash = compute_ledger_payload_hash(
+                agent_id=agent_id,
+                amount_micros=ctx.amount_micros,
+                currency=norm_currency,
+                payee=ctx.recipient,
+                protocol=protocol,
+                policy_hash=ctx.policy_hash,
+            )
+            req = PaymentRequest(
+                rail=norm_rail,
+                agent_id=agent_id,
+                amount_micros=ctx.amount_micros,
+                currency=norm_currency,
+                recipient=ctx.recipient,
+                domain=domain,
+                idempotency_key=f"perkfold:{agent_id}:rail:{norm_rail}:{idempotency_key}",
+                category=category,
+                description=description,
+                reservation_id=ctx.reservation_id,
+                params=dict(params or {}),
+            )
+            try:
+                result = await connector.execute(req)
+            except Exception:
+                if ctx.release_on_error:
+                    await asyncio.to_thread(self._ledger.release, ctx.reservation_id)
+                if ctx.approval_id is not None:
+                    await asyncio.to_thread(
+                        self._store.release_approval_settlement_claim, ctx.approval_id
+                    )
+                raise
 
-        return await asyncio.to_thread(
-            self._settle_and_record,
-            agent_id,
-            ctx,
-            result,
-            norm_rail=norm_rail,
-            scoped_key=scoped_key,
-            payload_hash=payload_hash,
-        )
+            return await asyncio.to_thread(
+                self._settle_and_record,
+                agent_id,
+                ctx,
+                result,
+                norm_rail=norm_rail,
+                idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
+                ledger_payload_hash=ledger_hash,
+            )
 
     @staticmethod
     def _as_dict(value: Any) -> dict[str, Any]:

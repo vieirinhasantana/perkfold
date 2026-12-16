@@ -6,16 +6,21 @@ from perkfold._version import __version__
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import (
     ApprovalRecord,
+    DuplicateIntentWindowError,
+    HoldExpiredInsufficientBudgetError,
     IdempotencyMismatchError,
     IdempotencyRecord,
     MPPSessionRecord,
     OptionalTrustBadgeRule,
+    PolicyChangedReapprovalRequiredError,
     PolicyCheckResult,
     PolicyDecision,
     PolicyLimits,
     PolicyRules,
     SpendPolicy,
+    compute_ledger_payload_hash,
     compute_payload_hash,
+    compute_policy_hash,
 )
 from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import (
@@ -34,7 +39,11 @@ from perkfold.domain.ports import (
     stripe_minor_to_micros,
 )
 from perkfold.infrastructure.config.policy_loader import load_policy_yaml
-from perkfold.infrastructure.config.settings import PerkfoldSettings
+from perkfold.infrastructure.config.settings import (
+    FORBIDDEN_AGENT_ENV_KEYS,
+    PerkfoldSettings,
+    validate_agent_runtime_env,
+)
 from perkfold.infrastructure.connectors import (
     EvmCryptoRailConnector,
     HttpWebhookConnector,
@@ -48,8 +57,10 @@ from perkfold.infrastructure.connectors import (
 from perkfold.infrastructure.gateways import (
     HttpxEvmCryptoGateway,
     HttpxStripeGateway,
+    parse_x402_payment_requirement,
 )
 from perkfold.infrastructure.persistence import (
+    PerkfoldSQLiteLedger,
     PerkfoldStore,
     PostgresPerkfoldLedger,
     PostgresPerkfoldStore,
@@ -65,8 +76,11 @@ __all__ = [
     "ConnectorExecutionError",
     "CryptoGatewayError",
     "CryptoTransferResult",
+    "DuplicateIntentWindowError",
     "EvmCryptoRailConnector",
     "EvmX402Settler",
+    "FORBIDDEN_AGENT_ENV_KEYS",
+    "HoldExpiredInsufficientBudgetError",
     "HttpWebhookConnector",
     "HttpxEvmCryptoGateway",
     "HttpxStripeGateway",
@@ -80,9 +94,11 @@ __all__ = [
     "PaymentExecutionResult",
     "PaymentRailInfo",
     "PaymentRequest",
+    "PerkfoldSQLiteLedger",
     "PerkfoldService",
     "PerkfoldSettings",
     "PerkfoldStore",
+    "PolicyChangedReapprovalRequiredError",
     "PolicyCheckResult",
     "PolicyDecision",
     "PolicyEngine",
@@ -97,7 +113,9 @@ __all__ = [
     "StripeVirtualCardResult",
     "WebhookConnectorConfig",
     "build_container",
+    "compute_ledger_payload_hash",
     "compute_payload_hash",
+    "compute_policy_hash",
     "create_app",
     "create_app_from_env",
     "create_perkfold_ledger",
@@ -107,5 +125,7 @@ __all__ = [
     "load_policy_yaml",
     "load_webhook_connectors_yaml",
     "micros_to_stripe_minor",
+    "parse_x402_payment_requirement",
     "stripe_minor_to_micros",
+    "validate_agent_runtime_env",
 ]

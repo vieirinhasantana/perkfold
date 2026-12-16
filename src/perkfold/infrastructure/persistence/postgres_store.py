@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from collections.abc import Iterator
@@ -152,6 +153,24 @@ _PG_STORE_MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=4,
+        name="unique_approvals_agent_idempotency",
+        statements=(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_agent_idempotency
+                ON approvals (agent_id, idempotency_key)
+            """,
+        ),
+    ),
+    Migration(
+        version=5,
+        name="approvals_policy_hash_and_context_id",
+        statements=(
+            "ALTER TABLE approvals ADD COLUMN policy_hash TEXT",
+            "ALTER TABLE approvals ADD COLUMN context_id TEXT",
+        ),
+    ),
 )
 
 
@@ -277,7 +296,9 @@ class PostgresPerkfoldStore:
             mandate_id=row["mandate_id"],
             mandate_jwt=row["mandate_jwt"],
             idempotency_key=row["idempotency_key"],
+            policy_hash=row.get("policy_hash") if isinstance(row, dict) else row["policy_hash"],
             payload_hash=row["payload_hash"],
+            context_id=row.get("context_id") if isinstance(row, dict) else row["context_id"],
             expires_at=datetime.fromisoformat(row["expires_at"]) if row["expires_at"] else None,
             task_id=row["task_id"],
             webhook_url=row["webhook_url"],
@@ -313,6 +334,94 @@ class PostgresPerkfoldStore:
             )
             return self._row_to_approval(row) if row is not None else None
 
+    def get_approval_by_mandate_id(self, mandate_id: str) -> ApprovalRecord | None:
+        with self._borrow_conn() as conn:
+            row = pg_fetchone(
+                conn,
+                "SELECT * FROM approvals WHERE mandate_id = %s",
+                (mandate_id,),
+            )
+            return self._row_to_approval(row) if row is not None else None
+
+    def claim_approval_resolution(self, approval_id: str) -> str | None:
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._borrow_conn() as conn:
+            pg_execute(conn, "BEGIN")
+            try:
+                row = pg_fetchone(
+                    conn,
+                    "SELECT status FROM approvals WHERE id = %s FOR UPDATE",
+                    (approval_id,),
+                )
+                if row is None:
+                    pg_execute(conn, "COMMIT")
+                    return None
+                prev_status = str(row["status"])
+                if prev_status not in ("pending_human", "expired"):
+                    pg_execute(conn, "COMMIT")
+                    raise ValueError(f"Approval {approval_id!r} is already {prev_status!r}")
+                pg_execute(
+                    conn,
+                    "UPDATE approvals SET status = %s, updated_at = %s WHERE id = %s",
+                    ("resolving", now_iso, approval_id),
+                )
+                pg_execute(conn, "COMMIT")
+                return prev_status
+            except Exception:
+                with contextlib.suppress(Exception):
+                    pg_execute(conn, "ROLLBACK")
+                raise
+
+    def release_approval_resolution_claim(
+        self, approval_id: str, restore_status: str
+    ) -> None:
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._borrow_conn() as conn:
+            pg_execute(
+                conn,
+                "UPDATE approvals SET status = %s, updated_at = %s WHERE id = %s AND status = %s",
+                (restore_status, now_iso, approval_id, "resolving"),
+            )
+
+    def claim_approval_settlement(self, approval_id: str) -> bool:
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._borrow_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE approvals
+                SET status = %s, updated_at = %s
+                WHERE id = %s AND status = %s
+                """,
+                ("settling", now_iso, approval_id, "approved"),
+            )
+            return int(cur.rowcount or 0) == 1
+
+    def finalize_approval_settlement(self, approval_id: str) -> None:
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._borrow_conn() as conn:
+            pg_execute(
+                conn,
+                """
+                UPDATE approvals
+                SET status = %s, updated_at = %s
+                WHERE id = %s AND status IN (%s, %s)
+                """,
+                ("settled", now_iso, approval_id, "settling", "approved"),
+            )
+
+    def release_approval_settlement_claim(self, approval_id: str) -> None:
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._borrow_conn() as conn:
+            pg_execute(
+                conn,
+                """
+                UPDATE approvals
+                SET status = %s, updated_at = %s
+                WHERE id = %s AND status = %s
+                """,
+                ("approved", now_iso, approval_id, "settling"),
+            )
+
     def save_approval(self, record: ApprovalRecord) -> ApprovalRecord:
         with self._borrow_conn() as conn:
             pg_execute(
@@ -321,16 +430,20 @@ class PostgresPerkfoldStore:
                 INSERT INTO approvals (
                     id, agent_id, merchant, domain, category, amount_micros, currency,
                     status, reservation_id, mandate_id, mandate_jwt, idempotency_key,
-                    payload_hash, expires_at, task_id, webhook_url, reason, created_at, updated_at
+                    policy_hash, payload_hash, context_id, expires_at, task_id,
+                    webhook_url, reason, created_at, updated_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     reservation_id = excluded.reservation_id,
                     mandate_id = excluded.mandate_id,
                     mandate_jwt = excluded.mandate_jwt,
+                    policy_hash = excluded.policy_hash,
                     payload_hash = excluded.payload_hash,
+                    context_id = excluded.context_id,
                     expires_at = excluded.expires_at,
                     reason = excluded.reason,
                     updated_at = excluded.updated_at
@@ -348,7 +461,9 @@ class PostgresPerkfoldStore:
                     record.mandate_id,
                     record.mandate_jwt,
                     record.idempotency_key,
+                    record.policy_hash,
                     record.payload_hash,
+                    record.context_id,
                     _utc_iso(record.expires_at) if record.expires_at else None,
                     record.task_id,
                     record.webhook_url,

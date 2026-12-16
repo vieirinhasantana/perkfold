@@ -10,9 +10,11 @@ from perkfold.infrastructure.persistence.postgres_connection import (
 )
 from perkfold.infrastructure.persistence.postgres_ledger import PostgresPerkfoldLedger
 from perkfold.infrastructure.persistence.postgres_store import PostgresPerkfoldStore
+from perkfold.infrastructure.persistence.sqlite_ledger import PerkfoldSQLiteLedger
 from perkfold.infrastructure.persistence.sqlite_store import PerkfoldStore
 
 __all__ = [
+    "PerkfoldSQLiteLedger",
     "PerkfoldStore",
     "PostgresPerkfoldLedger",
     "PostgresPerkfoldStore",

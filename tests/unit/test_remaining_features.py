@@ -114,6 +114,7 @@ async def test_perkfold_rest_ops_mpp_x402_a2a_and_approval_webhook() -> None:
         approval_notifier=notifier,
         approval_webhook_url="https://hooks.example.com/approvals",
         x402_transport=transport,
+        admin_secret="test-admin-secret",
     )
 
     async with (
@@ -151,11 +152,14 @@ async def test_perkfold_rest_ops_mpp_x402_a2a_and_approval_webhook() -> None:
         assert len(listed.json()) == 1
 
         # 3. Get and update policy dynamically via REST
-        pol_get = await client.get("/oss/policies/ops-agent")
+        admin_headers = {"Authorization": "Bearer test-admin-secret"}
+        pol_get = await client.get("/oss/policies/ops-agent", headers=admin_headers)
         assert pol_get.status_code == 200
         updated_pol = pol_get.json()
         updated_pol["limits"]["daily_hard_cap"] = 500.0
-        pol_put = await client.put("/oss/policies/ops-agent", json=updated_pol)
+        pol_put = await client.put(
+            "/oss/policies/ops-agent", json=updated_pol, headers=admin_headers
+        )
         assert pol_put.status_code == 200
         assert Decimal(str(pol_put.json()["limits"]["daily_hard_cap"])) == Decimal("500.00")
 
@@ -224,6 +228,9 @@ async def test_perkfold_rest_ops_mpp_x402_a2a_and_approval_webhook() -> None:
             idempotency_key="exp-hold-1",
             expires_at=datetime.now(UTC) - timedelta(minutes=5),
         )
-        exp_resp = await client.post("/oss/reservations/expire")
+        exp_resp = await client.post(
+            "/oss/reservations/expire",
+            headers={"Authorization": "Bearer test-admin-secret"},
+        )
         assert exp_resp.status_code == 200
         assert exp_resp.json()["expired"] >= 1

@@ -14,6 +14,20 @@ from perkfold.domain.policy_engine import PolicyEngine
 from perkfold.domain.ports import LedgerPort, PerkfoldRepository
 
 
+def expire_stale_holds(
+    store: PerkfoldRepository | None,
+    ledger: LedgerPort,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Auto-expire pending approvals and ledger reservations where expires_at <= now."""
+    if store is not None:
+        store.expire_stale_approvals(now=now)
+    expire_fn = getattr(ledger, "expire_stale_reservations", None)
+    if callable(expire_fn):
+        expire_fn(now=now)
+
+
 class BudgetUseCases:
     """Manages agent policies, kill switches, budget queries, and dry-run policy checks."""
 
@@ -57,6 +71,7 @@ class BudgetUseCases:
         spend = self._ledger.get_daily_spend(agent_id, policy.currency, now=now)
         cap = policy.limits.daily_hard_cap_micros()
         auto = policy.limits.per_transaction_auto_micros()
+        daily_remaining_micros = cap - spend.total_committed_micros
         return {
             "agent_id": agent_id,
             "currency": policy.currency,
@@ -67,7 +82,8 @@ class BudgetUseCases:
             "settled_micros": spend.settled_micros,
             "pending_micros": spend.pending_micros,
             "total_committed_micros": spend.total_committed_micros,
-            "available_micros": max(0, cap - spend.total_committed_micros),
+            "daily_remaining_micros": daily_remaining_micros,
+            "available_micros": max(0, daily_remaining_micros),
         }
 
     def check_policy(

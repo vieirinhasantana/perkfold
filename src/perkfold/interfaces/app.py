@@ -44,11 +44,17 @@ from perkfold.infrastructure.config import (
     PerkfoldSettings,
     ensure_parent_dir,
     load_policy_yaml,
+    validate_agent_runtime_env,
 )
 from perkfold.infrastructure.persistence import is_postgres_dsn, normalize_sqlite_path
 from perkfold.interfaces.a2a_skills import register_a2a_skills
+from perkfold.interfaces.admin_middleware import AdminSecretMiddleware
 from perkfold.interfaces.container import build_container
-from perkfold.interfaces.http_routes import build_oss_router, build_stripe_webhook_router
+from perkfold.interfaces.http_routes import (
+    build_admin_router,
+    build_oss_router,
+    build_stripe_webhook_router,
+)
 from perkfold.interfaces.mcp_tools import register_mcp_tools
 
 
@@ -124,6 +130,7 @@ def create_app(
     mcp_token_verifier: TokenVerifier | None = None,
     a2a_auth_verifier: A2ATokenVerifier | None = None,
     require_auth: bool = False,
+    admin_secret: str | None = None,
     cors_allow_origins: Sequence[str] = (),
     rate_limit_rpm: int | None = None,
     max_request_body_bytes: int | None = 1_048_576,
@@ -139,6 +146,8 @@ def create_app(
     stripe_api_version: str = "2024-06-20",
     stripe_webhook_secret: str | None = None,
     stripe_default_cardholder_id: str | None = None,
+    stripe_default_payment_method: str | None = None,
+    stripe_default_customer: str | None = None,
     stripe_transport: httpx.AsyncBaseTransport | None = None,
     crypto_gateway: CryptoPaymentGateway | None = None,
     evm_rpc_url: str | None = None,
@@ -178,6 +187,8 @@ def create_app(
         stripe_api_base_url=stripe_api_base_url,
         stripe_api_version=stripe_api_version,
         stripe_default_cardholder_id=stripe_default_cardholder_id,
+        stripe_default_payment_method=stripe_default_payment_method,
+        stripe_default_customer=stripe_default_customer,
         stripe_transport=stripe_transport,
         crypto_gateway=crypto_gateway,
         evm_rpc_url=evm_rpc_url,
@@ -208,7 +219,7 @@ def create_app(
         token_verifier=mcp_token_verifier,
         require_auth=require_auth,
         oauth_metadata=oauth_metadata,
-        protected_paths=("/mcp", "/oss"),
+        protected_paths=("/mcp",),
     )
     register_mcp_tools(
         mcp,
@@ -240,9 +251,15 @@ def create_app(
         default_approval_webhook_url=approval_webhook_url,
     )
 
+    cleaned_admin_secret = (admin_secret or "").strip() or None
     oss_router = build_oss_router(
-        container.service, revocation_store=container.revocation_store
+        container.service,
+        revocation_store=container.revocation_store,
+        admin_secret=cleaned_admin_secret,
+        require_auth=require_auth,
+        token_verifier=mcp_token_verifier,
     )
+    admin_router = build_admin_router(container.service, admin_secret=cleaned_admin_secret)
     stripe_webhook_router = build_stripe_webhook_router(
         container.service, webhook_secret=stripe_webhook_secret
     )
@@ -252,7 +269,7 @@ def create_app(
         version=__version__,
         mcp_server=mcp,
         a2a_router=a2a.create_router(),
-        extra_routers=[oss_router, stripe_webhook_router],
+        extra_routers=[oss_router, admin_router, stripe_webhook_router],
         oauth_metadata=oauth_metadata,
         key_ring=key_ring,
         readiness_checks={"database": container.check_readiness},
@@ -260,6 +277,8 @@ def create_app(
         rate_limit_rpm=rate_limit_rpm,
         max_request_body_bytes=max_request_body_bytes,
     )
+    if cleaned_admin_secret:
+        app.add_middleware(AdminSecretMiddleware, admin_secret=cleaned_admin_secret)
     orig_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -287,6 +306,10 @@ def create_app(
 
 def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
     """Bootstrap a Perkfold OSS FastAPI app from environment variables and optional .env."""
+    if env_file is not None:
+        agent_env_candidate = Path(env_file).expanduser().resolve().parent / ".env.agent"
+        if agent_env_candidate.is_file():
+            validate_agent_runtime_env(agent_env_candidate)
     settings = PerkfoldSettings.from_env(env_file)
     settings.validate_runtime_security()
     dsn = settings.resolved_database_dsn()
@@ -328,6 +351,7 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         mcp_token_verifier=mcp_verifier,
         a2a_auth_verifier=a2a_verifier,
         require_auth=require_auth,
+        admin_secret=settings.admin_secret,
         cors_allow_origins=settings.cors_allow_origins,
         rate_limit_rpm=settings.rate_limit_rpm,
         max_request_body_bytes=settings.max_request_body_bytes,
@@ -340,6 +364,8 @@ def create_app_from_env(env_file: str | Path | None = ".env") -> FastAPI:
         stripe_api_version=settings.stripe_api_version,
         stripe_webhook_secret=settings.stripe_webhook_secret,
         stripe_default_cardholder_id=settings.stripe_default_cardholder_id,
+        stripe_default_payment_method=settings.stripe_default_payment_method,
+        stripe_default_customer=settings.stripe_default_customer,
         evm_rpc_url=settings.evm_rpc_url,
         evm_private_key=resolved_evm_key,
         evm_network=settings.evm_network,

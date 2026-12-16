@@ -31,7 +31,8 @@ Dependencies point strictly **inward**: `interfaces -> application / infrastruct
   - `schemas.py`: HTTP Pydantic request DTOs (`ApprovalDecisionBody`, `KillSwitchBody`, `RevocationBody`, `ApprovalRequestBody`, `UniversalPaymentBody`)
   - `mcp_tools.py`: `register_mcp_tools()`
   - `a2a_skills.py`: `register_a2a_skills()`
-  - `http_routes.py`: `build_oss_router()` (`/oss/*` REST endpoints)
+  - `admin_middleware.py`: `AdminSecretMiddleware` & `verify_admin_authorization()` for control-plane bearer auth
+  - `http_routes.py`: `build_oss_router()` (`/oss/*`), `build_admin_router()` (`/admin/*`), and `build_stripe_webhook_router()`
   - `app.py`: `create_app()` and `create_app_from_env()` entrypoints
   - `cli.py` / `__main__.py`: CLI runner (`python -m perkfold`)
 

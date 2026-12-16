@@ -30,6 +30,7 @@ async def test_perkfold_production_hardening_auth_persistence_and_ops(tmp_path: 
                 f"PERKFOLD_DB_PATH={db_path}",
                 "PERKFOLD_REQUIRE_AUTH=true",
                 "PERKFOLD_AUTH_API_KEYS=pk-ops-secret",
+                "PERKFOLD_ADMIN_SECRET=pk-admin-secret",
                 f"PERKFOLD_AUTH_JWT_PUBLIC_KEY_PATH={pub_pem}",
                 "PERKFOLD_AUTH_JWT_ISSUER=auth.perkfold.local",
                 "PERKFOLD_AUTH_JWT_AUDIENCE=perkfold-api",
@@ -82,7 +83,10 @@ async def test_perkfold_production_hardening_auth_persistence_and_ops(tmp_path: 
 
         ks_ok = await client1.post(
             "/oss/kill-switch",
-            headers={"X-API-Key": "pk-ops-secret", "Origin": "https://dashboard.example.com"},
+            headers={
+                "Authorization": "Bearer pk-admin-secret",
+                "Origin": "https://dashboard.example.com",
+            },
             json={"agent_id": "buyer-agent", "enabled": False},
         )
         assert ks_ok.status_code == 200
@@ -151,6 +155,7 @@ async def test_perkfold_jwks_oauth_revocation_and_cli_workers(tmp_path: Path) ->
                 f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
                 "PERKFOLD_REQUIRE_AUTH=true",
                 "PERKFOLD_AUTH_API_KEYS=pk-admin",
+                "PERKFOLD_ADMIN_SECRET=pk-admin-control",
                 f"PERKFOLD_AUTH_JWT_PUBLIC_KEY_PATH={pub_pem}",
                 "PERKFOLD_AUTH_JWT_ISSUER=https://auth.perkfold.local",
                 "PERKFOLD_WEBHOOK_HMAC_SECRET=hook-sec",
@@ -196,13 +201,15 @@ async def test_perkfold_jwks_oauth_revocation_and_cli_workers(tmp_path: Path) ->
 
         rev_resp = await client.post(
             "/oss/revocations",
-            headers={"X-API-Key": "pk-admin"},
+            headers={"Authorization": "Bearer pk-admin-control"},
             json={"item_id": "jti-rev-1", "reason": "compromised"},
         )
         assert rev_resp.status_code == 200
         assert rev_resp.json()["revoked"] == "jti-rev-1"
 
-        listed = await client.get("/oss/revocations", headers={"X-API-Key": "pk-admin"})
+        listed = await client.get(
+            "/oss/revocations", headers={"Authorization": "Bearer pk-admin-control"}
+        )
         assert listed.status_code == 200
         assert "jti-rev-1" in listed.json()["revoked_ids"]
 

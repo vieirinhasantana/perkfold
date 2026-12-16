@@ -56,7 +56,10 @@ class _SharedPgConn:
 async def test_perkfold_release_version_and_metadata(tmp_path: Path) -> None:
     assert __version__ == "1.0.0"
     env_file = tmp_path / ".env"
-    env_file.write_text(f"PERKFOLD_DB_PATH={tmp_path / 'pf.db'}\n", encoding="utf-8")
+    env_file.write_text(
+        f"PERKFOLD_DB_PATH={tmp_path / 'pf.db'}\nPERKFOLD_ADMIN_SECRET=test-release-admin\n",
+        encoding="utf-8",
+    )
     app = create_app_from_env(env_file)
     assert app.version == "1.0.0"
     async with (
@@ -75,6 +78,7 @@ def test_perkfold_fail_closed_production_validation(tmp_path: Path) -> None:
     env_missing_key = tmp_path / "missing.env"
     env_missing_key.write_text(
         f"PERKFOLD_DB_PATH={tmp_path / 'pf.db'}\n"
+        "PERKFOLD_ADMIN_SECRET=test-release-admin\n"
         f"PERKFOLD_SIGNING_KEY_PATH={tmp_path / 'does_not_exist.pem'}\n",
         encoding="utf-8",
     )
@@ -118,6 +122,7 @@ def test_perkfold_fail_closed_production_validation(tmp_path: Path) -> None:
         database_url="postgresql://u:p@localhost:5432/pf",
         workers=2,
         signing_key_path="/secrets/signing.pem",
+        admin_secret="pk-admin-prod",
         db_pool_min_size=2,
         db_pool_max_size=12,
     ).validate_runtime_security()

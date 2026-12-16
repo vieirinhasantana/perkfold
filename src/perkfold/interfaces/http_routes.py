@@ -9,20 +9,111 @@ from typing import Any
 
 from core_auth import RevocationStore
 from core_ledger import IdempotencyConflictError, InsufficientBudgetError
-from fastapi import APIRouter, HTTPException, Request
+from core_mcp import TokenVerifier
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from perkfold.application.service import PerkfoldService
-from perkfold.domain.entities import SpendPolicy
+from perkfold.domain.entities import (
+    DuplicateIntentWindowError,
+    HoldExpiredInsufficientBudgetError,
+    IdempotencyMismatchError,
+    PolicyChangedReapprovalRequiredError,
+    SpendPolicy,
+)
 from perkfold.domain.ports import ConnectorExecutionError, CryptoGatewayError, StripeGatewayError
 from perkfold.infrastructure.gateways.stripe_gateway import verify_stripe_webhook_signature
+from perkfold.interfaces.admin_middleware import verify_admin_authorization
 from perkfold.interfaces.schemas import (
+    AdminDecisionBody,
     ApprovalDecisionBody,
     ApprovalRequestBody,
     KillSwitchBody,
     RevocationBody,
     UniversalPaymentBody,
 )
+
+
+def _extract_credential(authorization: str | None, x_api_key: str | None) -> str | None:
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        if token:
+            return token
+    return (x_api_key or "").strip() or None
+
+
+def _admin_guard(admin_secret: str | None) -> Callable[..., Awaitable[None]]:
+    cleaned_secret = (admin_secret or "").strip() or None
+
+    async def require_admin(request: Request) -> None:
+        if getattr(request.state, "perkfold_admin_authenticated", False):
+            return
+        if verify_admin_authorization(request.headers.get("authorization"), cleaned_secret):
+            return
+        raise HTTPException(
+            status_code=401,
+            detail="Admin authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return require_admin
+
+
+async def _resolve_approval_or_http_error(
+    service: PerkfoldService,
+    approval_id: str,
+    *,
+    approved: bool,
+    reason: str | None,
+) -> dict[str, Any]:
+    try:
+        rec = await asyncio.to_thread(
+            service.resolve_approval,
+            approval_id,
+            approved=approved,
+            reason=reason,
+        )
+        return rec.model_dump(mode="json")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (
+        HoldExpiredInsufficientBudgetError,
+        PolicyChangedReapprovalRequiredError,
+    ) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+            headers={"X-Perkfold-Error-Code": exc.code},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _agent_guard(
+    token_verifier: TokenVerifier | None, *, require_auth: bool
+) -> Callable[..., Awaitable[None]]:
+    async def require_agent(
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> None:
+        if not require_auth:
+            return
+        credential = _extract_credential(authorization, x_api_key)
+        if credential is None or token_verifier is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        verified = await token_verifier.verify_token(credential)
+        if verified is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Token verification failed",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return require_agent
 
 _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
     (IdempotencyConflictError, 409),
@@ -40,6 +131,16 @@ _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
 async def _execute_stripe_endpoint(call: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
     try:
         return await call()
+    except (
+        IdempotencyMismatchError,
+        DuplicateIntentWindowError,
+        PolicyChangedReapprovalRequiredError,
+    ) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+            headers={"X-Perkfold-Error-Code": exc.code},
+        ) from exc
     except Exception as exc:
         for exc_type, status_code in _STRIPE_HTTP_STATUS_MAP:
             if isinstance(exc, exc_type):
@@ -47,12 +148,17 @@ async def _execute_stripe_endpoint(call: Callable[[], Awaitable[dict[str, Any]]]
         raise
 
 
-def _register_payment_rail_routes(router: APIRouter, service: PerkfoldService) -> None:
-    @router.get("/rails")
+def _register_payment_rail_routes(
+    router: APIRouter,
+    service: PerkfoldService,
+    *,
+    agent_guard: Callable[..., Awaitable[None]],
+) -> None:
+    @router.get("/rails", dependencies=[Depends(agent_guard)])
     async def list_payment_rails() -> dict[str, list[dict[str, Any]]]:
         return {"rails": await asyncio.to_thread(service.list_rails)}
 
-    @router.post("/payments")
+    @router.post("/payments", dependencies=[Depends(agent_guard)])
     async def create_universal_payment(body: UniversalPaymentBody) -> dict[str, Any]:
         return await _execute_stripe_endpoint(
             lambda: service.pay(
@@ -67,6 +173,9 @@ def _register_payment_rail_routes(router: APIRouter, service: PerkfoldService) -
                 description=body.description,
                 params=body.params,
                 task_id=body.task_id,
+                context_id=body.context_id,
+                allow_repeat=body.allow_repeat,
+                request_nonce=body.request_nonce,
                 trust_attestation=body.trust_attestation,
                 approval_id=body.approval_id,
                 ap2_mandate_jwt=body.ap2_mandate_jwt,
@@ -106,17 +215,20 @@ def build_stripe_webhook_router(
 
 
 def _register_revocation_routes(
-    router: APIRouter, revocation_store: RevocationStore | None
+    router: APIRouter,
+    revocation_store: RevocationStore | None,
+    *,
+    admin_guard: Callable[..., Awaitable[None]],
 ) -> None:
     if revocation_store is None:
         return
 
-    @router.post("/revocations")
+    @router.post("/revocations", dependencies=[Depends(admin_guard)])
     async def revoke_item(body: RevocationBody) -> dict[str, str | None]:
         await asyncio.to_thread(revocation_store.revoke, body.item_id, reason=body.reason)
         return {"revoked": body.item_id, "reason": body.reason}
 
-    @router.get("/revocations")
+    @router.get("/revocations", dependencies=[Depends(admin_guard)])
     async def list_revocations() -> dict[str, list[str]]:
         items = await asyncio.to_thread(revocation_store.list_revoked)
         return {"revoked_ids": items}
@@ -126,11 +238,16 @@ def build_oss_router(
     service: PerkfoldService,
     *,
     revocation_store: RevocationStore | None = None,
+    admin_secret: str | None = None,
+    require_auth: bool = False,
+    token_verifier: TokenVerifier | None = None,
 ) -> APIRouter:
     """Build local OSS REST endpoints for approvals, kill switch, revocations, and CSV export."""
     router = APIRouter(prefix="/oss", tags=["perkfold-oss"])
+    admin_guard = _admin_guard(admin_secret)
+    agent_guard = _agent_guard(token_verifier, require_auth=require_auth)
 
-    @router.post("/approvals")
+    @router.post("/approvals", dependencies=[Depends(agent_guard)])
     async def create_approval(body: ApprovalRequestBody) -> dict[str, Any]:
         rec = await _execute_stripe_endpoint(
             lambda: asyncio.to_thread(
@@ -143,6 +260,9 @@ def build_oss_router(
                     idempotency_key=body.idempotency_key,
                     category=body.category,
                     task_id=body.task_id,
+                    context_id=body.context_id,
+                    allow_repeat=body.allow_repeat,
+                    request_nonce=body.request_nonce,
                     trust_attestation=body.trust_attestation,
                     webhook_url=body.webhook_url,
                     parent_mandate_jwt=body.parent_mandate_jwt,
@@ -151,24 +271,15 @@ def build_oss_router(
         )
         return rec
 
-    @router.post("/approvals/{approval_id}/decision")
+    @router.post("/approvals/{approval_id}/decision", dependencies=[Depends(admin_guard)])
     async def decide_approval(
         approval_id: str, body: ApprovalDecisionBody
     ) -> dict[str, Any]:
-        try:
-            rec = await asyncio.to_thread(
-                service.resolve_approval,
-                approval_id,
-                approved=body.approved,
-                reason=body.reason,
-            )
-            return rec.model_dump(mode="json")
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return await _resolve_approval_or_http_error(
+            service, approval_id, approved=body.approved, reason=body.reason
+        )
 
-    @router.get("/approvals")
+    @router.get("/approvals", dependencies=[Depends(agent_guard)])
     async def list_approvals(
         agent_id: str | None = None, status: str | None = None
     ) -> list[dict[str, Any]]:
@@ -177,32 +288,70 @@ def build_oss_router(
         )
         return [r.model_dump(mode="json") for r in rows]
 
-    @router.get("/policies/{agent_id}")
+    @router.get("/policies/{agent_id}", dependencies=[Depends(admin_guard)])
     async def get_policy(agent_id: str) -> dict[str, Any]:
         pol = await asyncio.to_thread(service.get_policy, agent_id)
         return pol.model_dump(mode="json")
 
-    @router.put("/policies/{agent_id}")
+    @router.put("/policies/{agent_id}", dependencies=[Depends(admin_guard)])
     async def put_policy(agent_id: str, policy: SpendPolicy) -> dict[str, Any]:
         updated = policy.model_copy(update={"agent_id": agent_id})
         saved = await asyncio.to_thread(service.upsert_policy, updated)
         return saved.model_dump(mode="json")
 
-    @router.post("/reservations/expire")
+    @router.post("/reservations/expire", dependencies=[Depends(admin_guard)])
     async def expire_reservations() -> dict[str, int]:
         count = await asyncio.to_thread(service.expire_pending_reservations)
         return {"expired": count}
 
-    @router.post("/kill-switch")
+    @router.post("/kill-switch", dependencies=[Depends(admin_guard)])
     async def set_kill_switch(body: KillSwitchBody) -> dict[str, Any]:
         updated = await asyncio.to_thread(service.set_kill_switch, body.agent_id, body.enabled)
         return {"agent_id": updated.agent_id, "kill_switch": updated.kill_switch}
 
-    @router.get("/transactions/export.csv", response_class=PlainTextResponse)
+    @router.get(
+        "/transactions/export.csv",
+        response_class=PlainTextResponse,
+        dependencies=[Depends(admin_guard)],
+    )
     async def export_csv(agent_id: str | None = None) -> PlainTextResponse:
         csv_text = await asyncio.to_thread(service.export_transactions_csv, agent_id=agent_id)
         return PlainTextResponse(content=csv_text, media_type="text/csv")
 
-    _register_payment_rail_routes(router, service)
-    _register_revocation_routes(router, revocation_store)
+    _register_payment_rail_routes(router, service, agent_guard=agent_guard)
+    _register_revocation_routes(
+        router, revocation_store, admin_guard=admin_guard
+    )
+    return router
+
+
+def build_admin_router(
+    service: PerkfoldService, *, admin_secret: str | None
+) -> APIRouter:
+    """Build explicit /admin control-plane endpoints guarded by PERKFOLD_ADMIN_SECRET."""
+    router = APIRouter(prefix="/admin", tags=["perkfold-admin"])
+    admin_guard = _admin_guard(admin_secret)
+
+    @router.post("/approve", dependencies=[Depends(admin_guard)])
+    async def approve(body: AdminDecisionBody) -> dict[str, Any]:
+        return await _resolve_approval_or_http_error(
+            service, body.approval_id, approved=True, reason=body.reason
+        )
+
+    @router.post("/deny", dependencies=[Depends(admin_guard)])
+    async def deny(body: AdminDecisionBody) -> dict[str, Any]:
+        return await _resolve_approval_or_http_error(
+            service, body.approval_id, approved=False, reason=body.reason
+        )
+
+    @router.put("/policy", dependencies=[Depends(admin_guard)])
+    async def put_policy(policy: SpendPolicy) -> dict[str, Any]:
+        saved = await asyncio.to_thread(service.upsert_policy, policy)
+        return saved.model_dump(mode="json")
+
+    @router.post("/kill-switch", dependencies=[Depends(admin_guard)])
+    async def set_kill_switch(body: KillSwitchBody) -> dict[str, Any]:
+        updated = await asyncio.to_thread(service.set_kill_switch, body.agent_id, body.enabled)
+        return {"agent_id": updated.agent_id, "kill_switch": updated.kill_switch}
+
     return router

@@ -49,6 +49,14 @@ class LedgerPort(DailySpendReader, Protocol):
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reserve",
+        payload_hash: str | None = None,
+        payee: str | None = None,
+        policy_hash: str = "",
+        context_id: str | None = None,
+        duplicate_intent_window_seconds: int = 0,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
     ) -> Reservation: ...
 
     def settle(
@@ -63,6 +71,8 @@ class LedgerPort(DailySpendReader, Protocol):
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]: ...
 
     def release(self, reservation_id: str, *, now: datetime | None = None) -> Reservation: ...
@@ -97,6 +107,20 @@ class PerkfoldRepository(Protocol):
     ) -> ApprovalRecord | None: ...
 
     def get_approval(self, approval_id: str) -> ApprovalRecord | None: ...
+
+    def get_approval_by_mandate_id(self, mandate_id: str) -> ApprovalRecord | None: ...
+
+    def claim_approval_resolution(self, approval_id: str) -> str | None: ...
+
+    def release_approval_resolution_claim(
+        self, approval_id: str, restore_status: str
+    ) -> None: ...
+
+    def claim_approval_settlement(self, approval_id: str) -> bool: ...
+
+    def finalize_approval_settlement(self, approval_id: str) -> None: ...
+
+    def release_approval_settlement_claim(self, approval_id: str) -> None: ...
 
     def save_approval(self, record: ApprovalRecord) -> ApprovalRecord: ...
 

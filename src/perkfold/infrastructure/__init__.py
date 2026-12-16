@@ -3,6 +3,7 @@
 from perkfold.infrastructure.config import PerkfoldSettings, load_policy_yaml
 from perkfold.infrastructure.gateways import HttpxX402Gateway
 from perkfold.infrastructure.persistence import (
+    PerkfoldSQLiteLedger,
     PerkfoldStore,
     PostgresPerkfoldLedger,
     PostgresPerkfoldStore,
@@ -12,6 +13,7 @@ from perkfold.infrastructure.persistence import (
 
 __all__ = [
     "HttpxX402Gateway",
+    "PerkfoldSQLiteLedger",
     "PerkfoldSettings",
     "PerkfoldStore",
     "PostgresPerkfoldLedger",

@@ -11,12 +11,11 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from core_ledger import (
     DailySpendSummary,
-    IdempotencyConflictError,
     InsufficientBudgetError,
     InvalidReservationStateError,
     Receipt,
@@ -27,12 +26,21 @@ from core_ledger import (
 )
 from core_ledger.infrastructure.migrations import Migration, apply_postgres_migrations
 
+from perkfold.domain.entities import (
+    DuplicateIntentWindowError,
+    HoldExpiredInsufficientBudgetError,
+    IdempotencyMismatchError,
+    PolicyChangedReapprovalRequiredError,
+    compute_ledger_payload_hash,
+)
 from perkfold.infrastructure.persistence.postgres_connection import (
     PostgresConnectionPool,
     pg_execute,
     pg_fetchall,
     pg_fetchone,
 )
+
+_DEFAULT_TTL_SECONDS = 900
 
 _PG_LEDGER_SCHEMA: tuple[str, ...] = (
     """
@@ -42,7 +50,7 @@ _PG_LEDGER_SCHEMA: tuple[str, ...] = (
         amount_micros BIGINT NOT NULL,
         currency TEXT NOT NULL,
         status TEXT NOT NULL,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         request_fingerprint TEXT NOT NULL,
         task_id TEXT,
         merchant TEXT,
@@ -70,7 +78,7 @@ _PG_LEDGER_SCHEMA: tuple[str, ...] = (
         merchant TEXT NOT NULL,
         amount_micros BIGINT NOT NULL,
         currency TEXT NOT NULL,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         request_fingerprint TEXT NOT NULL,
         receipt_url TEXT,
         receipt_hash TEXT NOT NULL,
@@ -92,21 +100,35 @@ def _utc_now(now: datetime | None = None) -> datetime:
     return now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
 
 
+def _to_epoch_us(dt: datetime) -> int:
+    return int(_utc_now(dt).timestamp() * 1_000_000)
+
+
 def _canonical_hash(data: Any) -> str:
     encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _map_status(raw_status: str) -> ReservationStatus:
+    if raw_status == "approved":
+        fallback: ReservationStatus = getattr(
+            ReservationStatus, "APPROVED", ReservationStatus.PENDING
+        )
+        return fallback
+    return ReservationStatus(raw_status)
+
+
 def _row_to_reservation(row: Any) -> Reservation:
+    payee_val = row.get("payee") if isinstance(row, dict) else row["payee"]
     return Reservation(
         id=row["id"],
         agent_id=row["agent_id"],
         amount_micros=int(row["amount_micros"]),
         currency=row["currency"],
-        status=ReservationStatus(row["status"]),
+        status=_map_status(str(row["status"])),
         idempotency_key=row["idempotency_key"],
         task_id=row["task_id"],
-        merchant=row["merchant"],
+        merchant=row["merchant"] or payee_val,
         mandate_hash=row["mandate_hash"],
         expires_at=datetime.fromisoformat(row["expires_at"]) if row["expires_at"] else None,
         created_at=datetime.fromisoformat(row["created_at"]),
@@ -153,6 +175,39 @@ _PG_LEDGER_MIGRATIONS: tuple[Migration, ...] = (
         name="initial_perkfold_ledger_schema",
         statements=_PG_LEDGER_SCHEMA,
     ),
+    Migration(
+        version=2,
+        name="ledger_payload_hash_and_scoped_idempotency",
+        statements=(
+            "ALTER TABLE reservations ADD COLUMN payload_hash TEXT",
+            "ALTER TABLE reservations ADD COLUMN protocol TEXT",
+            "ALTER TABLE transactions ADD COLUMN payload_hash TEXT",
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_reservations_agent_idempotency
+                ON reservations (agent_id, idempotency_key)
+            """,
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_transactions_agent_idempotency
+                ON transactions (agent_id, idempotency_key)
+            """,
+        ),
+    ),
+    Migration(
+        version=3,
+        name="payee_policy_hash_context_and_duplicate_intent_index",
+        statements=(
+            "ALTER TABLE reservations ADD COLUMN payee TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE reservations ADD COLUMN policy_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE reservations ADD COLUMN context_id TEXT",
+            "ALTER TABLE reservations ADD COLUMN request_nonce TEXT",
+            "ALTER TABLE reservations ADD COLUMN created_at_epoch_us BIGINT NOT NULL DEFAULT 0",
+            "UPDATE reservations SET payee = COALESCE(merchant, '') WHERE payee = ''",
+            """
+            CREATE INDEX IF NOT EXISTS idx_reservations_duplicate_intent
+                ON reservations (agent_id, context_id, payee, amount_micros, created_at)
+            """,
+        ),
+    ),
 )
 
 
@@ -186,6 +241,18 @@ class PostgresPerkfoldLedger:
         self._owns_pool = conn is None and pool is None
         with self._borrow_conn() as active:
             apply_postgres_migrations(active, _PG_LEDGER_MIGRATIONS, scope="perkfold_ledger")
+            with contextlib.suppress(Exception):
+                pg_execute(
+                    active,
+                    "ALTER TABLE reservations DROP CONSTRAINT IF EXISTS "
+                    "reservations_idempotency_key_key",
+                )
+            with contextlib.suppress(Exception):
+                pg_execute(
+                    active,
+                    "ALTER TABLE transactions DROP CONSTRAINT IF EXISTS "
+                    "transactions_idempotency_key_key",
+                )
 
     @property
     def _conn(self) -> Any:
@@ -221,8 +288,21 @@ class PostgresPerkfoldLedger:
         lock_key = f"ledger:{agent_id}:{currency}:{day_utc}"
         pg_execute(self._conn, "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
 
+    def _lock_agent_day_reservations(
+        self, agent_id: str, currency: str, day_utc: str
+    ) -> None:
+        pg_fetchall(
+            self._conn,
+            """
+            SELECT id FROM reservations
+            WHERE agent_id = %s AND currency = %s AND created_day_utc = %s
+            FOR UPDATE
+            """,
+            (agent_id, currency, day_utc),
+        )
+
     def _expire_stale(self, now_dt: datetime) -> int:
-        now_us = int(now_dt.timestamp() * 1_000_000)
+        now_us = _to_epoch_us(now_dt)
         with self._conn.cursor() as cur:
             cur.execute(
                 """
@@ -271,28 +351,115 @@ class PostgresPerkfoldLedger:
             """
             SELECT COALESCE(SUM(amount_micros), 0) AS total
             FROM reservations
-            WHERE agent_id = %s AND currency = %s AND created_day_utc = %s AND status = %s
+            WHERE agent_id = %s AND currency = %s AND created_day_utc = %s
+              AND status IN ('pending', 'approved')
             """,
-            (agent_id, currency, day_utc, ReservationStatus.PENDING.value),
+            (agent_id, currency, day_utc),
         )
         assert settled_row is not None and pending_row is not None
         return int(settled_row["total"]), int(pending_row["total"])
 
     def _find_idempotent_reservation(
-        self, idempotency_key: str, fingerprint: str
+        self, agent_id: str, idempotency_key: str, payload_hash: str
     ) -> Reservation | None:
         existing = pg_fetchone(
             self._conn,
-            "SELECT * FROM reservations WHERE idempotency_key = %s",
-            (idempotency_key,),
+            "SELECT * FROM reservations WHERE agent_id = %s AND idempotency_key = %s",
+            (agent_id, idempotency_key),
         )
         if existing is None:
             return None
-        if existing["request_fingerprint"] != fingerprint:
-            raise IdempotencyConflictError(
-                f"Idempotency key {idempotency_key!r} reused with different payload"
+        stored_hash = existing.get("payload_hash") or existing["request_fingerprint"]
+        if stored_hash != payload_hash:
+            raise IdempotencyMismatchError(
+                f"IDEMPOTENCY_MISMATCH: idempotency_key {idempotency_key!r} "
+                "already used with a different payload_hash"
             )
         return _row_to_reservation(existing)
+
+    def _find_idempotent_transaction(
+        self, agent_id: str, idempotency_key: str, payload_hash: str
+    ) -> tuple[Transaction, Receipt] | None:
+        existing = pg_fetchone(
+            self._conn,
+            "SELECT * FROM transactions WHERE agent_id = %s AND idempotency_key = %s",
+            (agent_id, idempotency_key),
+        )
+        if existing is None:
+            return None
+        stored_hash = existing.get("payload_hash") or existing["request_fingerprint"]
+        if stored_hash != payload_hash:
+            raise IdempotencyMismatchError(
+                f"IDEMPOTENCY_MISMATCH: idempotency_key {idempotency_key!r} "
+                "already used with a different payload_hash"
+            )
+        tx = _row_to_transaction(existing)
+        return tx, _receipt_from_tx(tx)
+
+    def _assert_no_duplicate_intent(
+        self,
+        *,
+        agent_id: str,
+        context_id: str | None,
+        payee: str,
+        amount_micros: int,
+        currency: str,
+        window_seconds: int,
+        allow_repeat: bool,
+        request_nonce: str | None,
+        now_us: int,
+    ) -> None:
+        norm_ctx = (context_id or "").strip()
+        if allow_repeat or window_seconds <= 0 or not norm_ctx:
+            return
+        cutoff_us = now_us - (window_seconds * 1_000_000)
+        if request_nonce is not None:
+            dup = pg_fetchone(
+                self._conn,
+                """
+                SELECT id FROM reservations
+                WHERE agent_id = %s
+                  AND context_id = %s
+                  AND payee = %s
+                  AND amount_micros = %s
+                  AND currency = %s
+                  AND status IN ('pending', 'approved', 'settled')
+                  AND created_at_epoch_us >= %s
+                  AND COALESCE(request_nonce, '') = %s
+                LIMIT 1
+                """,
+                (
+                    agent_id,
+                    norm_ctx,
+                    payee,
+                    amount_micros,
+                    currency,
+                    cutoff_us,
+                    request_nonce.strip(),
+                ),
+            )
+        else:
+            dup = pg_fetchone(
+                self._conn,
+                """
+                SELECT id FROM reservations
+                WHERE agent_id = %s
+                  AND context_id = %s
+                  AND payee = %s
+                  AND amount_micros = %s
+                  AND currency = %s
+                  AND status IN ('pending', 'approved', 'settled')
+                  AND created_at_epoch_us >= %s
+                LIMIT 1
+                """,
+                (agent_id, norm_ctx, payee, amount_micros, currency, cutoff_us),
+            )
+        if dup is not None:
+            raise DuplicateIntentWindowError(
+                f"DUPLICATE_INTENT_WINDOW: duplicate spend intent for payee={payee!r} "
+                f"amount_micros={amount_micros} in context_id={norm_ctx!r} "
+                f"within {window_seconds}s"
+            )
 
     def _assert_daily_cap(
         self,
@@ -324,46 +491,81 @@ class PostgresPerkfoldLedger:
         mandate_hash: str | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        protocol: str = "reserve",
+        payload_hash: str | None = None,
+        payee: str | None = None,
+        policy_hash: str = "",
+        context_id: str | None = None,
+        duplicate_intent_window_seconds: int = 0,
+        allow_repeat: bool = False,
+        request_nonce: str | None = None,
     ) -> Reservation:
         if amount_micros < 0:
             raise ValueError("amount_micros must be non-negative")
         norm_currency = currency.upper()
         now_dt = _utc_now(now)
+        now_us = _to_epoch_us(now_dt)
         day_utc = now_dt.strftime("%Y-%m-%d")
-        fingerprint = _canonical_hash(
-            {
-                "agent_id": agent_id,
-                "amount_micros": amount_micros,
-                "currency": norm_currency,
-                "task_id": task_id,
-                "merchant": merchant,
-                "mandate_hash": mandate_hash,
-            }
+        norm_protocol = protocol.strip().lower() or "reserve"
+        norm_payee = (payee if payee is not None else (merchant or "")).strip()
+        norm_merchant = merchant if merchant is not None else (norm_payee or None)
+        norm_policy_hash = policy_hash.strip()
+        eff_ctx = (context_id if context_id is not None else task_id) or None
+        resolved_hash = payload_hash or compute_ledger_payload_hash(
+            agent_id=agent_id,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            payee=norm_payee,
+            protocol=norm_protocol,
+            policy_hash=norm_policy_hash,
         )
 
         with self._borrow_conn():
             self._begin()
             try:
                 self._advisory_lock(agent_id, norm_currency, day_utc)
-                existing = self._find_idempotent_reservation(idempotency_key, fingerprint)
+                self._lock_agent_day_reservations(agent_id, norm_currency, day_utc)
+                self._expire_stale(now_dt)
+                existing = self._find_idempotent_reservation(
+                    agent_id, idempotency_key, resolved_hash
+                )
                 if existing is not None:
                     self._commit()
                     return existing
-                self._expire_stale(now_dt)
+                self._assert_no_duplicate_intent(
+                    agent_id=agent_id,
+                    context_id=eff_ctx,
+                    payee=norm_payee,
+                    amount_micros=amount_micros,
+                    currency=norm_currency,
+                    window_seconds=duplicate_intent_window_seconds,
+                    allow_repeat=allow_repeat,
+                    request_nonce=request_nonce,
+                    now_us=now_us,
+                )
                 self._assert_daily_cap(
                     agent_id, norm_currency, day_utc, amount_micros, daily_hard_cap_micros
                 )
                 res_id = f"res_{uuid.uuid4().hex}"
                 now_iso = now_dt.isoformat()
-                exp_dt = _utc_now(expires_at) if expires_at is not None else None
+                exp_dt = (
+                    _utc_now(expires_at)
+                    if expires_at is not None
+                    else now_dt + timedelta(seconds=_DEFAULT_TTL_SECONDS)
+                )
                 pg_execute(
                     self._conn,
                     """
                     INSERT INTO reservations (
                         id, agent_id, amount_micros, currency, status, idempotency_key,
-                        request_fingerprint, task_id, merchant, mandate_hash,
-                        expires_at, expires_at_epoch_us, created_day_utc, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        request_fingerprint, payload_hash, policy_hash, payee, context_id,
+                        request_nonce, protocol, task_id, merchant, mandate_hash,
+                        expires_at, expires_at_epoch_us, created_day_utc,
+                        created_at, created_at_epoch_us, updated_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
                     """,
                     (
                         res_id,
@@ -372,14 +574,21 @@ class PostgresPerkfoldLedger:
                         norm_currency,
                         ReservationStatus.PENDING.value,
                         idempotency_key,
-                        fingerprint,
+                        resolved_hash,
+                        resolved_hash,
+                        norm_policy_hash,
+                        norm_payee,
+                        eff_ctx.strip() if eff_ctx else None,
+                        request_nonce.strip() if request_nonce else None,
+                        norm_protocol,
                         task_id,
-                        merchant,
+                        norm_merchant,
                         mandate_hash,
-                        exp_dt.isoformat() if exp_dt else None,
-                        int(exp_dt.timestamp() * 1_000_000) if exp_dt else None,
+                        exp_dt.isoformat(),
+                        _to_epoch_us(exp_dt),
                         day_utc,
                         now_iso,
+                        now_us,
                         now_iso,
                     ),
                 )
@@ -392,16 +601,149 @@ class PostgresPerkfoldLedger:
                 self._rollback()
                 raise
 
+    def approve_reservation(
+        self,
+        reservation_id: str,
+        *,
+        current_policy_hash: str,
+        daily_hard_cap_micros: int | None,
+        ttl_seconds: int = _DEFAULT_TTL_SECONDS,
+        now: datetime | None = None,
+    ) -> Reservation:
+        """Atomically approve a pending hold or re-reserve an expired hold under FOR UPDATE."""
+        now_dt = _utc_now(now)
+        now_iso = now_dt.isoformat()
+        day_utc = now_dt.strftime("%Y-%m-%d")
+        new_exp = now_dt + timedelta(seconds=max(1, ttl_seconds))
+        committed = False
+
+        with self._borrow_conn():
+            self._begin()
+            try:
+                head = pg_fetchone(
+                    self._conn,
+                    "SELECT agent_id, currency FROM reservations WHERE id = %s",
+                    (reservation_id,),
+                )
+                if head is None:
+                    raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
+                self._advisory_lock(head["agent_id"], head["currency"], day_utc)
+                self._lock_agent_day_reservations(head["agent_id"], head["currency"], day_utc)
+
+                row = pg_fetchone(
+                    self._conn,
+                    "SELECT * FROM reservations WHERE id = %s FOR UPDATE",
+                    (reservation_id,),
+                )
+                assert row is not None
+                stored_pol = str(row.get("policy_hash") or "").strip()
+                if stored_pol and current_policy_hash and stored_pol != current_policy_hash.strip():
+                    if str(row["status"]) in ("pending", "approved"):
+                        pg_execute(
+                            self._conn,
+                            "UPDATE reservations SET status = 'released', updated_at = %s "
+                            "WHERE id = %s",
+                            (now_iso, reservation_id),
+                        )
+                    self._commit()
+                    committed = True
+                    raise PolicyChangedReapprovalRequiredError(
+                        "POLICY_CHANGED_REAPPROVAL_REQUIRED: Active policy changed since "
+                        "reservation was requested"
+                    )
+
+                self._expire_stale(now_dt)
+                row = pg_fetchone(
+                    self._conn,
+                    "SELECT * FROM reservations WHERE id = %s FOR UPDATE",
+                    (reservation_id,),
+                )
+                assert row is not None
+                raw_status = str(row["status"])
+                if raw_status == "approved":
+                    self._commit()
+                    committed = True
+                    return _row_to_reservation(row)
+                if raw_status == "pending":
+                    pg_execute(
+                        self._conn,
+                        "UPDATE reservations SET status = 'approved', expires_at = %s, "
+                        "expires_at_epoch_us = %s, updated_at = %s WHERE id = %s",
+                        (new_exp.isoformat(), _to_epoch_us(new_exp), now_iso, reservation_id),
+                    )
+                    upd = pg_fetchone(
+                        self._conn, "SELECT * FROM reservations WHERE id = %s", (reservation_id,)
+                    )
+                    self._commit()
+                    committed = True
+                    return _row_to_reservation(upd)
+                if raw_status == "expired":
+                    try:
+                        self._assert_daily_cap(
+                            row["agent_id"],
+                            row["currency"],
+                            day_utc,
+                            int(row["amount_micros"]),
+                            daily_hard_cap_micros,
+                        )
+                    except InsufficientBudgetError as exc:
+                        self._commit()
+                        committed = True
+                        raise HoldExpiredInsufficientBudgetError(
+                            f"HOLD_EXPIRED_INSUFFICIENT_BUDGET: {exc}"
+                        ) from exc
+                    pg_execute(
+                        self._conn,
+                        "UPDATE reservations SET status = 'approved', created_day_utc = %s, "
+                        "expires_at = %s, expires_at_epoch_us = %s, updated_at = %s WHERE id = %s",
+                        (
+                            day_utc,
+                            new_exp.isoformat(),
+                            _to_epoch_us(new_exp),
+                            now_iso,
+                            reservation_id,
+                        ),
+                    )
+                    upd = pg_fetchone(
+                        self._conn, "SELECT * FROM reservations WHERE id = %s", (reservation_id,)
+                    )
+                    self._commit()
+                    committed = True
+                    return _row_to_reservation(upd)
+
+                self._commit()
+                committed = True
+                raise InvalidReservationStateError(
+                    f"Cannot approve reservation in status {raw_status!r}"
+                )
+            except Exception:
+                if not committed:
+                    self._rollback()
+                raise
+
     def _settled_replay(
-        self, row: Any, actual_amount_micros: int | None
+        self,
+        row: Any,
+        *,
+        actual_amount_micros: int | None,
+        payload_hash: str,
+        tx_idem_key: str,
     ) -> tuple[Reservation, Transaction, Receipt]:
         tx_row = pg_fetchone(
             self._conn, "SELECT * FROM transactions WHERE reservation_id = %s", (row["id"],)
         )
         if tx_row is None:
             raise InvalidReservationStateError("Settled reservation missing transaction")
-        if actual_amount_micros is not None and actual_amount_micros != tx_row["amount_micros"]:
-            raise IdempotencyConflictError("Reservation already settled with a different amount")
+        stored_hash = tx_row.get("payload_hash") or tx_row["request_fingerprint"]
+        amount_changed = (
+            actual_amount_micros is not None
+            and actual_amount_micros != int(tx_row["amount_micros"])
+        )
+        if amount_changed or (stored_hash and stored_hash != payload_hash):
+            raise IdempotencyMismatchError(
+                f"IDEMPOTENCY_MISMATCH: transaction key {tx_idem_key!r} "
+                "already settled with a different payload_hash"
+            )
         self._commit()
         tx = _row_to_transaction(tx_row)
         return _row_to_reservation(row), tx, _receipt_from_tx(tx)
@@ -418,6 +760,50 @@ class PostgresPerkfoldLedger:
             )
         return amount
 
+    def _check_settle_policy_and_state(
+        self,
+        row: Any,
+        *,
+        reservation_id: str,
+        expected_policy_hash: str | None,
+        now_iso: str,
+        now_us: int,
+    ) -> bool:
+        raw_status = str(row["status"])
+        stored_pol = str(row.get("policy_hash") or "").strip()
+        if (
+            expected_policy_hash
+            and stored_pol
+            and stored_pol != expected_policy_hash.strip()
+        ):
+            if raw_status in ("pending", "approved"):
+                pg_execute(
+                    self._conn,
+                    "UPDATE reservations SET status = 'released', updated_at = %s WHERE id = %s",
+                    (now_iso, reservation_id),
+                )
+            self._commit()
+            raise PolicyChangedReapprovalRequiredError(
+                "POLICY_CHANGED_REAPPROVAL_REQUIRED: Active policy changed before settlement"
+            )
+        if raw_status in ("released", "expired"):
+            raise InvalidReservationStateError(
+                f"Cannot settle reservation in status {raw_status!r}"
+            )
+        if (
+            raw_status == "pending"
+            and row["expires_at_epoch_us"] is not None
+            and row["expires_at_epoch_us"] <= now_us
+        ):
+            pg_execute(
+                self._conn,
+                "UPDATE reservations SET status = %s, updated_at = %s WHERE id = %s",
+                (ReservationStatus.EXPIRED.value, now_iso, reservation_id),
+            )
+            self._commit()
+            raise InvalidReservationStateError("Reservation has expired")
+        return False
+
     def settle(
         self,
         reservation_id: str,
@@ -430,10 +816,14 @@ class PostgresPerkfoldLedger:
         actual_amount_micros: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
+        expected_policy_hash: str | None = None,
     ) -> tuple[Reservation, Transaction, Receipt]:
         now_dt = _utc_now(now)
         now_iso = now_dt.isoformat()
-        now_us = int(now_dt.timestamp() * 1_000_000)
+        now_us = _to_epoch_us(now_dt)
+        committed = False
 
         with self._borrow_conn():
             self._begin()
@@ -445,25 +835,58 @@ class PostgresPerkfoldLedger:
                 )
                 if row is None:
                     raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
-                status = ReservationStatus(row["status"])
-                if status == ReservationStatus.SETTLED:
-                    return self._settled_replay(row, actual_amount_micros)
-                if status in (ReservationStatus.RELEASED, ReservationStatus.EXPIRED):
-                    raise InvalidReservationStateError(
-                        f"Cannot settle reservation in status {status.value!r}"
-                    )
-                if row["expires_at_epoch_us"] is not None and row["expires_at_epoch_us"] <= now_us:
-                    pg_execute(
-                        self._conn,
-                        "UPDATE reservations SET status = %s, updated_at = %s WHERE id = %s",
-                        (ReservationStatus.EXPIRED.value, now_iso, reservation_id),
-                    )
+                final_merchant = merchant or row["merchant"] or row.get("payee") or "unknown"
+                tx_idem_key = idempotency_key or f"settle:{reservation_id}"
+                check_amount = (
+                    actual_amount_micros
+                    if actual_amount_micros is not None
+                    else int(row["amount_micros"])
+                )
+                resolved_hash = payload_hash or compute_ledger_payload_hash(
+                    agent_id=row["agent_id"],
+                    amount_micros=check_amount,
+                    currency=row["currency"],
+                    payee=final_merchant,
+                    protocol=protocol,
+                    policy_hash=str(row.get("policy_hash") or ""),
+                )
+
+                existing_tx = self._find_idempotent_transaction(
+                    row["agent_id"], tx_idem_key, resolved_hash
+                )
+                if existing_tx is not None:
                     self._commit()
-                    raise InvalidReservationStateError("Reservation has expired")
+                    committed = True
+                    return _row_to_reservation(row), existing_tx[0], existing_tx[1]
+
+                if str(row["status"]) == ReservationStatus.SETTLED.value:
+                    res = self._settled_replay(
+                        row,
+                        actual_amount_micros=actual_amount_micros,
+                        payload_hash=resolved_hash,
+                        tx_idem_key=tx_idem_key,
+                    )
+                    committed = True
+                    return res
+
+                try:
+                    self._check_settle_policy_and_state(
+                        row,
+                        reservation_id=reservation_id,
+                        expected_policy_hash=expected_policy_hash,
+                        now_iso=now_iso,
+                        now_us=now_us,
+                    )
+                except PolicyChangedReapprovalRequiredError:
+                    committed = True
+                    raise
+                except InvalidReservationStateError as exc:
+                    if str(exc) == "Reservation has expired":
+                        committed = True
+                    raise
 
                 amount = self._resolve_settle_amount(row, actual_amount_micros)
                 tx_id = f"tx_{uuid.uuid4().hex}"
-                final_merchant = merchant or row["merchant"] or "unknown"
                 final_mandate_hash = mandate_hash or row["mandate_hash"]
                 receipt_hash = _canonical_hash(
                     {
@@ -479,14 +902,6 @@ class PostgresPerkfoldLedger:
                         "issued_at": now_iso,
                     }
                 )
-                fp = _canonical_hash(
-                    {
-                        "reservation_id": reservation_id,
-                        "amount_micros": amount,
-                        "protocol": protocol,
-                        "merchant": final_merchant,
-                    }
-                )
                 pg_execute(
                     self._conn,
                     "UPDATE reservations SET status = %s, updated_at = %s WHERE id = %s",
@@ -498,9 +913,11 @@ class PostgresPerkfoldLedger:
                     INSERT INTO transactions (
                         id, agent_id, reservation_id, mandate_id, mandate_hash, task_id,
                         protocol, merchant, amount_micros, currency, idempotency_key,
-                        request_fingerprint, receipt_url, receipt_hash, metadata_json,
-                        created_day_utc, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        request_fingerprint, payload_hash, receipt_url, receipt_hash,
+                        metadata_json, created_day_utc, created_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
                     """,
                     (
                         tx_id,
@@ -513,8 +930,9 @@ class PostgresPerkfoldLedger:
                         final_merchant,
                         amount,
                         row["currency"],
-                        f"settle:{reservation_id}",
-                        fp,
+                        tx_idem_key,
+                        resolved_hash,
+                        resolved_hash,
                         receipt_url,
                         receipt_hash,
                         json.dumps(dict(metadata or {}), sort_keys=True),
@@ -529,12 +947,12 @@ class PostgresPerkfoldLedger:
                     self._conn, "SELECT * FROM transactions WHERE id = %s", (tx_id,)
                 )
                 self._commit()
+                committed = True
                 tx = _row_to_transaction(tx_row)
                 return _row_to_reservation(upd_res), tx, _receipt_from_tx(tx)
-            except InvalidReservationStateError:
-                raise
             except Exception:
-                self._rollback()
+                if not committed:
+                    self._rollback()
                 raise
 
     def release(self, reservation_id: str, *, now: datetime | None = None) -> Reservation:
@@ -549,11 +967,11 @@ class PostgresPerkfoldLedger:
                 )
                 if row is None:
                     raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
-                status = ReservationStatus(row["status"])
-                if status == ReservationStatus.RELEASED:
+                raw_status = str(row["status"])
+                if raw_status == "released":
                     self._commit()
                     return _row_to_reservation(row)
-                if status == ReservationStatus.SETTLED:
+                if raw_status == "settled":
                     raise InvalidReservationStateError("Cannot release a settled reservation")
                 pg_execute(
                     self._conn,
@@ -583,6 +1001,7 @@ class PostgresPerkfoldLedger:
         with self._borrow_conn():
             self._begin()
             try:
+                self._lock_agent_day_reservations(agent_id, norm_currency, target_day)
                 self._expire_stale(now_dt)
                 settled, pending = self._committed_micros_for_day(
                     agent_id, norm_currency, target_day

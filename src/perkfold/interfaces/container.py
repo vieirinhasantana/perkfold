@@ -121,6 +121,8 @@ def _build_connector_registry(
     *,
     stripe_gateway: StripePaymentGateway | None,
     stripe_default_cardholder_id: str | None,
+    stripe_default_payment_method: str | None,
+    stripe_default_customer: str | None,
     stripe_transport: httpx.AsyncBaseTransport | None,
     crypto_gateway: CryptoPaymentGateway | None,
     evm_network: str,
@@ -144,6 +146,8 @@ def _build_connector_registry(
             StripeRailConnector(
                 stripe_gateway,
                 default_cardholder_id=stripe_default_cardholder_id,
+                default_payment_method=stripe_default_payment_method,
+                default_customer=stripe_default_customer,
             )
         )
     if crypto_gateway is not None and registry.get("evm_crypto") is None:
@@ -215,6 +219,8 @@ def build_container(
     stripe_api_base_url: str = "https://api.stripe.com",
     stripe_api_version: str = "2024-06-20",
     stripe_default_cardholder_id: str | None = None,
+    stripe_default_payment_method: str | None = None,
+    stripe_default_customer: str | None = None,
     stripe_transport: httpx.AsyncBaseTransport | None = None,
     crypto_gateway: CryptoPaymentGateway | None = None,
     evm_rpc_url: str | None = None,
@@ -264,6 +270,8 @@ def build_container(
     connector_registry = _build_connector_registry(
         stripe_gateway=resolved_stripe_gateway,
         stripe_default_cardholder_id=stripe_default_cardholder_id,
+        stripe_default_payment_method=stripe_default_payment_method,
+        stripe_default_customer=stripe_default_customer,
         stripe_transport=stripe_transport,
         crypto_gateway=resolved_crypto_gateway,
         evm_network=evm_network,

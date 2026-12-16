@@ -69,6 +69,12 @@ def _build_stripe_connector(
     cardholder_id = _resolve_secret(
         item, env_map=env_map, direct_key="cardholder_id", env_key="cardholder_id_env"
     )
+    payment_method = _resolve_secret(
+        item, env_map=env_map, direct_key="payment_method", env_key="payment_method_env"
+    )
+    customer = _resolve_secret(
+        item, env_map=env_map, direct_key="customer", env_key="customer_env"
+    )
     api_version = str(item.get("api_version") or "2024-06-20")
     gateway = HttpxStripeGateway(
         secret_key=secret_key,
@@ -80,6 +86,8 @@ def _build_stripe_connector(
         gateway,
         name=name,
         default_cardholder_id=cardholder_id,
+        default_payment_method=payment_method,
+        default_customer=customer,
         owns_gateway=True,
     )
 

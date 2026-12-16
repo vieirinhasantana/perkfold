@@ -16,6 +16,17 @@ from perkfold.domain.ports import (
     micros_to_stripe_minor,
 )
 
+_FORBIDDEN_RAW_CARD_PARAMS = frozenset({"card_number", "number", "pan", "cvc", "cvv"})
+
+
+def _reject_raw_card_params(params: dict[str, object]) -> None:
+    for key in params:
+        if key.strip().lower() in _FORBIDDEN_RAW_CARD_PARAMS:
+            raise ValueError(
+                "Raw card numbers/CVC are forbidden; configure server-side payment "
+                "methods or Issuing virtual cards"
+            )
+
 
 class StripeRailConnector:
     """Unified PaymentConnector for Stripe PaymentIntents and single-use Issuing virtual cards."""
@@ -26,10 +37,14 @@ class StripeRailConnector:
         *,
         name: str = "stripe",
         default_cardholder_id: str | None = None,
+        default_payment_method: str | None = None,
+        default_customer: str | None = None,
         owns_gateway: bool = False,
     ) -> None:
         self._gateway = gateway
         self._default_cardholder_id = default_cardholder_id
+        self._default_payment_method = default_payment_method
+        self._default_customer = default_customer
         self._owns_gateway = owns_gateway
         self._info = PaymentRailInfo(
             name=name.strip().lower() or "stripe",
@@ -113,6 +128,7 @@ class StripeRailConnector:
 
     async def execute(self, request: PaymentRequest) -> PaymentExecutionResult:
         """Create a Stripe PaymentIntent or single-use Issuing virtual card."""
+        _reject_raw_card_params(request.params)
         amount_minor = micros_to_stripe_minor(request.amount_micros, request.currency)
         mode = str(request.params.get("mode") or "payment_intent").strip().lower()
         if mode == "virtual_card":
@@ -120,8 +136,8 @@ class StripeRailConnector:
         if mode != "payment_intent":
             raise ValueError(f"Unsupported Stripe connector mode: {mode!r}")
 
-        payment_method = request.params.get("payment_method")
-        customer = request.params.get("customer")
+        payment_method = request.params.get("payment_method") or self._default_payment_method
+        customer = request.params.get("customer") or self._default_customer
         confirm = bool(request.params.get("confirm", True))
         metadata: dict[str, str] = {
             "perkfold_agent_id": request.agent_id,

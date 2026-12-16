@@ -2,16 +2,21 @@
 
 from perkfold.domain.entities import (
     ApprovalRecord,
+    DuplicateIntentWindowError,
+    HoldExpiredInsufficientBudgetError,
     IdempotencyMismatchError,
     IdempotencyRecord,
     MPPSessionRecord,
     OptionalTrustBadgeRule,
+    PolicyChangedReapprovalRequiredError,
     PolicyCheckResult,
     PolicyDecision,
     PolicyLimits,
     PolicyRules,
     SpendPolicy,
+    compute_ledger_payload_hash,
     compute_payload_hash,
+    compute_policy_hash,
 )
 from perkfold.domain.policy_engine import PolicyEngine, domain_matches
 from perkfold.domain.ports import (
@@ -26,12 +31,15 @@ from perkfold.domain.ports import (
 __all__ = [
     "ApprovalRecord",
     "DailySpendReader",
+    "DuplicateIntentWindowError",
+    "HoldExpiredInsufficientBudgetError",
     "IdempotencyMismatchError",
     "IdempotencyRecord",
     "LedgerPort",
     "MPPSessionRecord",
     "OptionalTrustBadgeRule",
     "PerkfoldRepository",
+    "PolicyChangedReapprovalRequiredError",
     "PolicyCheckResult",
     "PolicyDecision",
     "PolicyEngine",
@@ -41,6 +49,8 @@ __all__ = [
     "X402AuthorizeCallback",
     "X402CallResult",
     "X402PaymentGateway",
+    "compute_ledger_payload_hash",
     "compute_payload_hash",
+    "compute_policy_hash",
     "domain_matches",
 ]

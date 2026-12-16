@@ -1,0 +1,17 @@
+version: "1.0"
+agent_id: "research-agent-01"
+currency: "USD"
+limits:
+  per_transaction_auto: 50.00
+  daily_hard_cap: 300.00
+  require_human_above: 50.00
+rules:
+  allowed_domains:
+    - "api.example.com"
+    - "api.stripe.com"
+  blocked_categories:
+    - "gambling"
+reservation_ttl_seconds: 900
+duplicate_intent_window_seconds: 60
+credential_ttl_seconds: 300
+kill_switch: false

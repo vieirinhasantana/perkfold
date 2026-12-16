@@ -15,6 +15,11 @@ from perkfold.domain.ports import ApprovalNotifier
 logger = logging.getLogger(__name__)
 
 
+def _resolve_a2a_context_id(envelope: TaskEnvelope) -> str:
+    raw = envelope.input.get("context_id") or envelope.context_id
+    return str(raw).strip() if raw else ""
+
+
 def _register_payment_skills(a2a: A2AServer, service: PerkfoldService) -> None:
     @a2a.skill(
         id="pay-x402",
@@ -34,6 +39,9 @@ def _register_payment_skills(a2a: A2AServer, service: PerkfoldService) -> None:
             domain=envelope.input.get("domain"),
             category=str(envelope.input.get("category", "")),
             task_id=task.task_id,
+            context_id=_resolve_a2a_context_id(envelope),
+            allow_repeat=bool(envelope.input.get("allow_repeat", False)),
+            request_nonce=envelope.input.get("request_nonce"),
             trust_attestation=envelope.trust_attestation,
         )
 
@@ -111,6 +119,9 @@ def _register_universal_skills(a2a: A2AServer, service: PerkfoldService) -> None
             description=envelope.input.get("description"),
             params=params,
             task_id=task.task_id,
+            context_id=_resolve_a2a_context_id(envelope),
+            allow_repeat=bool(envelope.input.get("allow_repeat", False)),
+            request_nonce=envelope.input.get("request_nonce"),
             trust_attestation=envelope.trust_attestation,
             approval_id=envelope.input.get("approval_id"),
             ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
@@ -161,13 +172,11 @@ def register_a2a_skills(
     async def request_approval_skill(
         envelope: TaskEnvelope, task: TaskRecord
     ) -> dict[str, Any] | InputRequired:
-        if "approved" in envelope.input and "approval_id" in envelope.input:
-            resolved = await asyncio.to_thread(
-                service.resolve_approval,
-                str(envelope.input["approval_id"]),
-                approved=bool(envelope.input["approved"]),
+        if "approved" in envelope.input:
+            raise PermissionError(
+                "Approval decisions require admin control-plane authentication "
+                "(/admin/approve or /admin/deny)."
             )
-            return resolved.model_dump(mode="json")
 
         target_hook = envelope.webhook_url or default_approval_webhook_url
         rec = await asyncio.to_thread(
@@ -180,6 +189,9 @@ def register_a2a_skills(
             idempotency_key=str(envelope.idempotency_key),
             category=str(envelope.input.get("category", "")),
             task_id=task.task_id,
+            context_id=_resolve_a2a_context_id(envelope),
+            allow_repeat=bool(envelope.input.get("allow_repeat", False)),
+            request_nonce=envelope.input.get("request_nonce"),
             trust_attestation=envelope.trust_attestation,
             webhook_url=target_hook,
             parent_mandate_jwt=envelope.input.get("parent_mandate_jwt"),

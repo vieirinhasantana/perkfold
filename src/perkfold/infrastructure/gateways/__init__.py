@@ -7,7 +7,10 @@ from perkfold.infrastructure.gateways.stripe_gateway import (
     HttpxStripeGateway,
     verify_stripe_webhook_signature,
 )
-from perkfold.infrastructure.gateways.x402_gateway import HttpxX402Gateway
+from perkfold.infrastructure.gateways.x402_gateway import (
+    HttpxX402Gateway,
+    parse_x402_payment_requirement,
+)
 
 __all__ = [
     "EvmX402Settler",
@@ -15,6 +18,7 @@ __all__ = [
     "HttpxStripeGateway",
     "HttpxX402Gateway",
     "encode_erc20_transfer_data",
+    "parse_x402_payment_requirement",
     "sign_eip3009_authorization",
     "verify_stripe_webhook_signature",
 ]

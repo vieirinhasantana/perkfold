@@ -163,11 +163,17 @@ class MPPSessionUseCases:
         return self._store.save_mpp_session(session)
 
     def charge_mpp_session(
-        self, session_id: str, *, amount: Decimal | int | str
+        self,
+        session_id: str,
+        *,
+        amount: Decimal | int | str,
+        agent_id: str | None = None,
     ) -> MPPSessionRecord:
         session = self._store.get_mpp_session(session_id)
         if session is None:
             raise KeyError(f"MPP session {session_id!r} not found")
+        if agent_id is not None and session.agent_id != agent_id:
+            raise PermissionError(f"MPP session {session_id!r} belongs to a different agent")
         if session.status != "open":
             raise ValueError(f"MPP session {session_id!r} is {session.status!r}")
 
@@ -183,10 +189,14 @@ class MPPSessionUseCases:
         session.spent_micros += delta
         return self._store.save_mpp_session(session)
 
-    def close_mpp_session(self, session_id: str) -> dict[str, Any]:
+    def close_mpp_session(
+        self, session_id: str, *, agent_id: str | None = None
+    ) -> dict[str, Any]:
         session = self._store.get_mpp_session(session_id)
         if session is None:
             raise KeyError(f"MPP session {session_id!r} not found")
+        if agent_id is not None and session.agent_id != agent_id:
+            raise PermissionError(f"MPP session {session_id!r} belongs to a different agent")
         if session.status != "open":
             return {"session": session.model_dump(mode="json"), "receipt_hash": None}
 

@@ -12,6 +12,7 @@ from core_mcp import DualTransportMCPServer
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import PolicyDecision
 from perkfold.domain.ports import ApprovalNotifier
+from perkfold.infrastructure.gateways.ssrf_guard import assert_safe_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,10 @@ def register_mcp_tools(
     ) -> dict[str, Any]:
         """Reserve funds immediately against daily_hard_cap and request approval / AP2 mandate."""
         agent_id = resolve_agent_id()
+        if webhook_url:
+            assert_safe_outbound_url(
+                webhook_url, resolve_dns=False, error_cls=ValueError, label="webhook"
+            )
         target_hook = webhook_url or default_approval_webhook_url
         rec = await asyncio.to_thread(
             service.request_approval,
@@ -282,12 +287,16 @@ def register_mcp_tools(
     @mcp.tool()
     async def perkfold_charge_mpp_session(session_id: str, amount: str) -> dict[str, Any]:
         """Charge an incremental amount against an open MPP session."""
-        sess = await asyncio.to_thread(service.charge_mpp_session, session_id, amount=amount)
+        agent_id = resolve_agent_id()
+        sess = await asyncio.to_thread(
+            service.charge_mpp_session, session_id, amount=amount, agent_id=agent_id
+        )
         return sess.model_dump(mode="json")
 
     @mcp.tool()
     async def perkfold_close_mpp_session(session_id: str) -> dict[str, Any]:
         """Close an MPP session, settling actual spend and releasing unused budget."""
-        return await asyncio.to_thread(service.close_mpp_session, session_id)
+        agent_id = resolve_agent_id()
+        return await asyncio.to_thread(service.close_mpp_session, session_id, agent_id=agent_id)
 
     _register_universal_tools(mcp, service, resolve_agent_id)

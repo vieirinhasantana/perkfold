@@ -15,15 +15,23 @@ from perkfold.domain.ports import DailySpendReader
 
 
 def domain_matches(domain: str, allowed_domains: list[str]) -> bool:
-    """Return True when allowed_domains is empty or domain matches an allowlisted entry."""
+    """Fail-closed domain allowlist check; requires explicit '*' to allow all domains."""
     if not allowed_domains:
-        return True
+        return False
     target = domain.strip().lower()
     if not target:
         return False
     for entry in allowed_domains:
         allowed = entry.strip().lower()
-        if target == allowed or target.endswith(f".{allowed}"):
+        if not allowed:
+            continue
+        if allowed == "*":
+            return True
+        if allowed.startswith("*."):
+            suffix = allowed[2:]
+            if target == suffix or target.endswith(f".{suffix}"):
+                return True
+        elif target == allowed or target.endswith(f".{allowed}"):
             return True
     return False
 

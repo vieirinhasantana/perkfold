@@ -27,7 +27,7 @@ from perkfold.domain.entities import (
     compute_payload_hash,
     compute_policy_hash,
 )
-from perkfold.domain.policy_engine import PolicyEngine
+from perkfold.domain.policy_engine import PolicyEngine, domain_matches
 from perkfold.domain.ports import LedgerPort, PerkfoldRepository, X402PaymentGateway
 
 
@@ -429,6 +429,12 @@ class X402PaymentUseCase:
         assert self._gateway is not None
         await asyncio.to_thread(expire_stale_holds, self._store, self._ledger)
         policy = await asyncio.to_thread(self._budget.get_policy, agent_id)
+        if policy.kill_switch:
+            raise X402PolicyDeniedError("Kill switch is active for this agent")
+        if not domain_matches(target_domain, policy.rules.allowed_domains):
+            raise X402PolicyDeniedError(
+                f"Domain {target_domain!r} is not in allowed_domains"
+            )
         policy_hash = compute_policy_hash(policy)
 
         resolved_approval = (

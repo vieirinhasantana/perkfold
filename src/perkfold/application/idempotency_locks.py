@@ -2,65 +2,28 @@
 
 from __future__ import annotations
 
-import asyncio
-import threading
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
-from core_ledger import InsufficientBudgetError, Receipt, Reservation, Transaction
+from core_ledger import (
+    InsufficientBudgetError,
+    KeyedAsyncLock,
+    KeyedThreadLock,
+    Receipt,
+    Reservation,
+    Transaction,
+)
 
 from perkfold.domain.entities import HoldExpiredInsufficientBudgetError
 from perkfold.domain.ports import LedgerPort
 
-
-class KeyedAsyncLock:
-    """Serializes concurrent async requests sharing the same (agent_id, idempotency_key)."""
-
-    def __init__(self) -> None:
-        self._guard = threading.Lock()
-        self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
-
-    @asynccontextmanager
-    async def hold(self, key: str) -> AsyncIterator[None]:
-        with self._guard:
-            lock, waiters = self._locks.get(key, (asyncio.Lock(), 0))
-            self._locks[key] = (lock, waiters + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            with self._guard:
-                cur_lock, cur_waiters = self._locks[key]
-                if cur_waiters <= 1:
-                    self._locks.pop(key, None)
-                else:
-                    self._locks[key] = (cur_lock, cur_waiters - 1)
-
-
-class KeyedThreadLock:
-    """Serializes concurrent threaded requests sharing the same (agent_id, idempotency_key)."""
-
-    def __init__(self) -> None:
-        self._guard = threading.Lock()
-        self._locks: dict[str, tuple[threading.RLock, int]] = {}
-
-    @contextmanager
-    def hold(self, key: str) -> Iterator[None]:
-        with self._guard:
-            lock, waiters = self._locks.get(key, (threading.RLock(), 0))
-            self._locks[key] = (lock, waiters + 1)
-        try:
-            with lock:
-                yield
-        finally:
-            with self._guard:
-                cur_lock, cur_waiters = self._locks[key]
-                if cur_waiters <= 1:
-                    self._locks.pop(key, None)
-                else:
-                    self._locks[key] = (cur_lock, cur_waiters - 1)
+__all__ = [
+    "KeyedAsyncLock",
+    "KeyedThreadLock",
+    "approve_reservation_atomic",
+    "reserve_with_payload_hash",
+    "settle_with_payload_hash",
+]
 
 
 def reserve_with_payload_hash(

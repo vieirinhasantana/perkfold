@@ -20,7 +20,12 @@ _MCP_HEADERS = {
 
 
 async def test_perkfold_ap2_chaining_revocation_and_idempotent_credential() -> None:
-    app = create_app(policy=SpendPolicy(agent_id="chain-agent"))
+    app = create_app(
+        policy=SpendPolicy(
+            agent_id="chain-agent",
+            rules=PolicyRules(allowed_domains=["api.example.com"]),
+        )
+    )
     svc = app.state.service
     rev_store = app.state.revocation_store
 

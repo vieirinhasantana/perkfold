@@ -9,7 +9,7 @@ from typing import Any
 
 from core_auth import RevocationStore
 from core_ledger import IdempotencyConflictError, InsufficientBudgetError
-from core_mcp import TokenVerifier
+from core_mcp import MCPAuthContext, TokenVerifier
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
@@ -22,6 +22,7 @@ from perkfold.domain.entities import (
     SpendPolicy,
 )
 from perkfold.domain.ports import ConnectorExecutionError, CryptoGatewayError, StripeGatewayError
+from perkfold.infrastructure.gateways.ssrf_guard import assert_safe_outbound_url
 from perkfold.infrastructure.gateways.stripe_gateway import verify_stripe_webhook_signature
 from perkfold.interfaces.admin_middleware import verify_admin_authorization
 from perkfold.interfaces.schemas import (
@@ -91,14 +92,16 @@ async def _resolve_approval_or_http_error(
 
 def _agent_guard(
     token_verifier: TokenVerifier | None, *, require_auth: bool
-) -> Callable[..., Awaitable[None]]:
+) -> Callable[..., Awaitable[MCPAuthContext | None]]:
     async def require_agent(
         authorization: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None),
-    ) -> None:
-        if not require_auth:
-            return
+    ) -> MCPAuthContext | None:
         credential = _extract_credential(authorization, x_api_key)
+        if not require_auth:
+            if credential is not None and token_verifier is not None:
+                return await token_verifier.verify_token(credential)
+            return None
         if credential is None or token_verifier is None:
             raise HTTPException(
                 status_code=401,
@@ -112,8 +115,30 @@ def _agent_guard(
                 detail="Token verification failed",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        return verified
 
     return require_agent
+
+
+def _enforce_agent_scope(
+    auth: MCPAuthContext | None, requested_agent_id: str | None
+) -> str | None:
+    if auth is None or not auth.agent_id:
+        return requested_agent_id
+    auth_agent = auth.agent_id.strip()
+    if (
+        requested_agent_id is not None
+        and requested_agent_id.strip()
+        and requested_agent_id.strip() != auth_agent
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Authenticated agent {auth_agent!r} is not allowed to act as "
+                f"{requested_agent_id!r}"
+            ),
+        )
+    return auth_agent
 
 _STRIPE_HTTP_STATUS_MAP: tuple[tuple[type[Exception], int], ...] = (
     (IdempotencyConflictError, 409),
@@ -152,17 +177,23 @@ def _register_payment_rail_routes(
     router: APIRouter,
     service: PerkfoldService,
     *,
-    agent_guard: Callable[..., Awaitable[None]],
+    agent_guard: Callable[..., Awaitable[MCPAuthContext | None]],
 ) -> None:
-    @router.get("/rails", dependencies=[Depends(agent_guard)])
+    agent_dep = Depends(agent_guard)
+
+    @router.get("/rails", dependencies=[agent_dep])
     async def list_payment_rails() -> dict[str, list[dict[str, Any]]]:
         return {"rails": await asyncio.to_thread(service.list_rails)}
 
-    @router.post("/payments", dependencies=[Depends(agent_guard)])
-    async def create_universal_payment(body: UniversalPaymentBody) -> dict[str, Any]:
+    @router.post("/payments")
+    async def create_universal_payment(
+        body: UniversalPaymentBody,
+        auth: MCPAuthContext | None = agent_dep,
+    ) -> dict[str, Any]:
+        effective_agent_id = _enforce_agent_scope(auth, body.agent_id) or body.agent_id
         return await _execute_stripe_endpoint(
             lambda: service.pay(
-                body.agent_id,
+                effective_agent_id,
                 rail=body.rail,
                 amount=body.amount,
                 currency=body.currency,
@@ -247,12 +278,25 @@ def build_oss_router(
     admin_guard = _admin_guard(admin_secret)
     agent_guard = _agent_guard(token_verifier, require_auth=require_auth)
 
-    @router.post("/approvals", dependencies=[Depends(agent_guard)])
-    async def create_approval(body: ApprovalRequestBody) -> dict[str, Any]:
+    agent_dep = Depends(agent_guard)
+
+    @router.post("/approvals")
+    async def create_approval(
+        body: ApprovalRequestBody,
+        auth: MCPAuthContext | None = agent_dep,
+    ) -> dict[str, Any]:
+        effective_agent_id = _enforce_agent_scope(auth, body.agent_id) or body.agent_id
+        if body.webhook_url:
+            try:
+                assert_safe_outbound_url(
+                    body.webhook_url, resolve_dns=False, error_cls=ValueError, label="webhook"
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         rec = await _execute_stripe_endpoint(
             lambda: asyncio.to_thread(
                 lambda: service.request_approval(
-                    body.agent_id,
+                    effective_agent_id,
                     merchant=body.merchant,
                     domain=body.domain,
                     amount=body.amount,
@@ -279,12 +323,15 @@ def build_oss_router(
             service, approval_id, approved=body.approved, reason=body.reason
         )
 
-    @router.get("/approvals", dependencies=[Depends(agent_guard)])
+    @router.get("/approvals")
     async def list_approvals(
-        agent_id: str | None = None, status: str | None = None
+        agent_id: str | None = None,
+        status: str | None = None,
+        auth: MCPAuthContext | None = agent_dep,
     ) -> list[dict[str, Any]]:
+        scoped_agent_id = _enforce_agent_scope(auth, agent_id)
         rows = await asyncio.to_thread(
-            service.list_approvals, agent_id=agent_id, status=status
+            service.list_approvals, agent_id=scoped_agent_id, status=status
         )
         return [r.model_dump(mode="json") for r in rows]
 

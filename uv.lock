@@ -12,7 +12,7 @@ resolution-markers = [
 
 [[package]]
 name = "agent-suite-oss"
-version = "0.3.3"
+version = "0.3.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -21,9 +21,9 @@ dependencies = [
     { name = "mcp" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/08/b1/7f4bdd18d03065406b50a6fb3334797681ca41351b1ee1fc57635257fe53/agent_suite_oss-0.3.3.tar.gz", hash = "sha256:163566d648981ec14557c9c04fb4f3b4810a8298acfafa45351df7b7a2d6717c", size = 83808, upload-time = "2026-12-08T21:51:08.799Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cf/b6/4ffece2fb1a92dd19414fd855190972e5ba362ab4deb323a81f2812a183d/agent_suite_oss-0.3.4.tar.gz", hash = "sha256:33a352ed3a256bc93954b11c77e5ddedd7d7220a327129a1daa24056e2d80782", size = 93861, upload-time = "2026-12-16T10:49:10.94Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/b0/f4730f1ecebf7ed33a4544fccb889bfb90ba5a3356e6416cc5e582abc1fe/agent_suite_oss-0.3.3-py3-none-any.whl", hash = "sha256:2132e424947b1a9d5be7ce1a376825d55266a821604b72c10a02ded5cb6ecbb3", size = 123917, upload-time = "2026-12-08T21:51:07.408Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/12/6ee59b96751cc2713157e788c1a3bcba03236928544fd0e4f2bde822fe10/agent_suite_oss-0.3.4-py3-none-any.whl", hash = "sha256:3a3a7c21743155238ebc5dcc7d5dc3ddc436731996e2371fe9003dbfddd21f31", size = 133220, upload-time = "2026-12-16T10:49:09.541Z" },
 ]
 
 [[package]]
@@ -59,7 +59,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-suite-oss", specifier = ">=0.3.3" },
+    { name = "agent-suite-oss", specifier = ">=0.3.4" },
     { name = "eth-account", marker = "extra == 'crypto'", specifier = ">=0.13" },
     { name = "psycopg", marker = "extra == 'async-postgres'", specifier = ">=3.2" },
     { name = "psycopg-pool", marker = "extra == 'async-postgres'", specifier = ">=3.2" },

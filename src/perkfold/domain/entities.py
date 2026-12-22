@@ -10,9 +10,10 @@ from enum import StrEnum
 from typing import Any
 
 from core_ledger import (
+    DuplicateIntentWindowError,
     IdempotencyConflictError,
     InsufficientBudgetError,
-    LedgerError,
+    compute_ledger_payload_hash,
     to_micros,
 )
 from pydantic import BaseModel, Field, field_validator
@@ -28,12 +29,6 @@ class HoldExpiredInsufficientBudgetError(InsufficientBudgetError):
     """Raised when a late approval cannot re-reserve its expired hold."""
 
     code: str = "HOLD_EXPIRED_INSUFFICIENT_BUDGET"
-
-
-class DuplicateIntentWindowError(LedgerError):
-    """Raised when a task repeats the same (payee, amount) with a new key inside the loop window."""
-
-    code: str = "DUPLICATE_INTENT_WINDOW"
 
 
 class PolicyChangedReapprovalRequiredError(PermissionError):
@@ -71,31 +66,24 @@ def compute_payload_hash(
     return hashlib.sha256(canonical).hexdigest()
 
 
-def compute_ledger_payload_hash(
-    *,
-    agent_id: str,
-    amount_micros: int,
-    currency: str,
-    payee: str,
-    protocol: str,
-    policy_hash: str = "",
-) -> str:
-    """Canonical SHA-256 digest over ledger reservation and transaction parameters."""
-    payload: dict[str, Any] = {
-        "agent_id": agent_id.strip(),
-        "amount_micros": int(amount_micros),
-        "currency": currency.strip().upper(),
-        "payee": payee.strip(),
-        "protocol": protocol.strip().lower(),
-    }
-    if policy_hash.strip():
-        payload["policy_hash"] = policy_hash.strip()
-    canonical = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+__all__ = [
+    "ApprovalRecord",
+    "DuplicateIntentWindowError",
+    "HoldExpiredInsufficientBudgetError",
+    "IdempotencyMismatchError",
+    "IdempotencyRecord",
+    "MPPSessionRecord",
+    "OptionalTrustBadgeRule",
+    "PolicyChangedReapprovalRequiredError",
+    "PolicyCheckResult",
+    "PolicyDecision",
+    "PolicyLimits",
+    "PolicyRules",
+    "SpendPolicy",
+    "compute_ledger_payload_hash",
+    "compute_payload_hash",
+    "compute_policy_hash",
+]
 
 
 def _coerce_decimal(value: Any) -> Decimal:

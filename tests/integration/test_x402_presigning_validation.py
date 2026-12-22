@@ -228,15 +228,14 @@ async def test_perkfold_pay_x402_parses_402_price_and_payee_and_rejects_before_s
         assert "amount_micros=25000000" in str(exc_v2.value)
         assert f"pay_to={_PAYEE_VERIFIED}" in str(exc_v2.value)
 
-        # 3. Cheap price but outside allowed_domains -> rejected before signing
+        # 3. Outside allowed_domains -> rejected before any HTTP request or signing
         with pytest.raises(X402PolicyDeniedError) as exc_dom:
             await service.pay_x402(
                 "research-agent-01",
                 url="https://untrusted.payapi.market/v1/cheap-scrape",
                 idempotency_key="x402-domain-blocked",
             )
-        assert "amount_micros=10000" in str(exc_dom.value)
-        assert f"pay_to={_PAYEE_UNTRUSTED}" in str(exc_dom.value)
+        assert "not in allowed_domains" in str(exc_dom.value)
 
         assert len(spy_settler.calls) == 0
         budget_before = service.get_budget("research-agent-01")
@@ -398,8 +397,7 @@ async def test_live_x402_payapi_market_presigning_price_and_domain_rejection() -
                 url=live_url,
                 idempotency_key="live-x402-domain-reject",
             )
-        assert f"amount_micros={parsed.amount_micros}" in str(exc_dom.value)
-        assert f"pay_to={parsed.pay_to}" in str(exc_dom.value)
+        assert "not in allowed_domains" in str(exc_dom.value)
         assert never_sign_dom.attempts == 0
         assert app_dom.state.service.get_budget("research-agent-01")["settled_micros"] == 0
     finally:

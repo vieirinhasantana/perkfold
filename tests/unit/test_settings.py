@@ -99,6 +99,11 @@ async def test_perkfold_official_domain_base_url_and_issuer(tmp_path: Path) -> N
     keypair = MLDSAKeyPair.generate()
     sign_pem = tmp_path / "signing.pem"
     sign_pem.write_text(keypair.private_pem(), encoding="utf-8")
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        "agent_id: research-agent-01\nrules:\n  allowed_domains:\n    - api.stripe.com\n",
+        encoding="utf-8",
+    )
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
@@ -106,6 +111,7 @@ async def test_perkfold_official_domain_base_url_and_issuer(tmp_path: Path) -> N
                 f"PERKFOLD_DB_PATH={tmp_path / 'domain.db'}",
                 "PERKFOLD_ADMIN_SECRET=test-admin-secret",
                 f"PERKFOLD_SIGNING_KEY_PATH={sign_pem}",
+                f"PERKFOLD_POLICY_PATH={policy_file}",
                 "PERKFOLD_BASE_URL=https://perkfold.dev",
                 "PERKFOLD_ISSUER=https://perkfold.dev",
             ]

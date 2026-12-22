@@ -21,6 +21,7 @@ from perkfold import (
     PerkfoldService,
     PerkfoldSettings,
     PerkfoldStore,
+    PolicyRules,
     PostgresPerkfoldLedger,
     PostgresPerkfoldStore,
     SpendPolicy,
@@ -106,7 +107,11 @@ def test_postgres_perkfold_store_and_ledger_end_to_end() -> None:
     ledger = PostgresPerkfoldLedger(conn=ledger_conn)
     assert any("amount_micros BIGINT NOT NULL" in q for q in ledger_conn.executed_sql)
 
-    policy = SpendPolicy(agent_id="pg-spender", currency="USD")
+    policy = SpendPolicy(
+        agent_id="pg-spender",
+        currency="USD",
+        rules=PolicyRules(allowed_domains=["stripe.com", "api.openai.com"]),
+    )
     service = PerkfoldService(
         ledger=ledger, store=store, default_policy=policy, default_org_id="org-pg"
     )

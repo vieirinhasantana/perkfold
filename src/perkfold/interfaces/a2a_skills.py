@@ -11,6 +11,7 @@ from core_a2a import A2AServer, InputRequired, TaskEnvelope, TaskRecord
 from perkfold.application.service import PerkfoldService
 from perkfold.domain.entities import PolicyDecision
 from perkfold.domain.ports import ApprovalNotifier
+from perkfold.infrastructure.gateways.ssrf_guard import assert_safe_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ def _register_payment_skills(a2a: A2AServer, service: PerkfoldService) -> None:
             service.charge_mpp_session,
             str(envelope.input["session_id"]),
             amount=str(envelope.input["amount"]),
+            agent_id=envelope.caller_agent_id,
         )
         return sess.model_dump(mode="json")
 
@@ -84,7 +86,9 @@ def _register_payment_skills(a2a: A2AServer, service: PerkfoldService) -> None:
     )
     async def close_mpp_skill(envelope: TaskEnvelope, task: TaskRecord) -> dict[str, Any]:
         return await asyncio.to_thread(
-            service.close_mpp_session, str(envelope.input["session_id"])
+            service.close_mpp_session,
+            str(envelope.input["session_id"]),
+            agent_id=envelope.caller_agent_id,
         )
 
 
@@ -178,6 +182,13 @@ def register_a2a_skills(
                 "(/admin/approve or /admin/deny)."
             )
 
+        if envelope.webhook_url:
+            assert_safe_outbound_url(
+                envelope.webhook_url,
+                resolve_dns=False,
+                error_cls=ValueError,
+                label="webhook",
+            )
         target_hook = envelope.webhook_url or default_approval_webhook_url
         rec = await asyncio.to_thread(
             service.request_approval,

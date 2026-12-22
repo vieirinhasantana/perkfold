@@ -295,12 +295,18 @@ class PerkfoldService:
         )
 
     def charge_mpp_session(
-        self, session_id: str, *, amount: Decimal | int | str
+        self,
+        session_id: str,
+        *,
+        amount: Decimal | int | str,
+        agent_id: str | None = None,
     ) -> MPPSessionRecord:
-        return self._mpp.charge_mpp_session(session_id, amount=amount)
+        return self._mpp.charge_mpp_session(session_id, amount=amount, agent_id=agent_id)
 
-    def close_mpp_session(self, session_id: str) -> dict[str, Any]:
-        return self._mpp.close_mpp_session(session_id)
+    def close_mpp_session(
+        self, session_id: str, *, agent_id: str | None = None
+    ) -> dict[str, Any]:
+        return self._mpp.close_mpp_session(session_id, agent_id=agent_id)
 
     def reconcile_stripe_webhook(self, event: dict[str, Any]) -> dict[str, Any]:
         """Reconcile verified Stripe webhook events against held ledger reservations."""

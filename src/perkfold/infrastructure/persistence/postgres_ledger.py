@@ -109,15 +109,6 @@ def _canonical_hash(data: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _map_status(raw_status: str) -> ReservationStatus:
-    if raw_status == "approved":
-        fallback: ReservationStatus = getattr(
-            ReservationStatus, "APPROVED", ReservationStatus.PENDING
-        )
-        return fallback
-    return ReservationStatus(raw_status)
-
-
 def _row_to_reservation(row: Any) -> Reservation:
     payee_val = row.get("payee") if isinstance(row, dict) else row["payee"]
     return Reservation(
@@ -125,7 +116,7 @@ def _row_to_reservation(row: Any) -> Reservation:
         agent_id=row["agent_id"],
         amount_micros=int(row["amount_micros"]),
         currency=row["currency"],
-        status=_map_status(str(row["status"])),
+        status=ReservationStatus(str(row["status"])),
         idempotency_key=row["idempotency_key"],
         task_id=row["task_id"],
         merchant=row["merchant"] or payee_val,

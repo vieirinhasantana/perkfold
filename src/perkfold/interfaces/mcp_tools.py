@@ -61,6 +61,7 @@ def _register_universal_tools(
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Authorize via PolicyEngine/AP2 and pay on any configured connector rail."""
         return await service.pay(
@@ -81,6 +82,7 @@ def _register_universal_tools(
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
+            dry_run=dry_run,
         )
 
 

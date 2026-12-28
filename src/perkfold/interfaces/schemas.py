@@ -88,6 +88,7 @@ class UniversalPaymentBody(BaseModel):
     trust_attestation: str | None = None
     approval_id: str | None = None
     ap2_mandate_jwt: str | None = None
+    dry_run: bool = False
 
     @field_validator("amount", mode="before")
     @classmethod

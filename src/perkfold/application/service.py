@@ -336,6 +336,7 @@ class PerkfoldService:
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Execute a policy-checked payment on any registered connector rail."""
         return await self._universal.pay(
@@ -356,6 +357,7 @@ class PerkfoldService:
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
+            dry_run=dry_run,
         )
 
     def export_transactions_csv(self, agent_id: str | None = None) -> str:

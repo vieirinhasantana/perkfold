@@ -456,3 +456,76 @@ async def test_approval_webhook_url_blocks_ssrf_across_rest_mcp_a2a_and_notifier
         assert a2a_resp.json()["state"] == "failed"
 
     assert dispatched_urls == []
+
+
+async def test_universal_pay_dry_run_never_mutates_ledger_or_calls_connector() -> None:
+    from perkfold.domain.ports import PaymentExecutionResult, PaymentRailInfo, PaymentRequest
+
+    class _SpyConnector:
+        def __init__(self) -> None:
+            self.executions = 0
+            self.info = PaymentRailInfo(
+                name="mock-rail",
+                description="Mock rail for dry-run test",
+                supported_currencies=("USD",),
+                kind="webhook",
+            )
+
+        async def execute(self, request: PaymentRequest) -> PaymentExecutionResult:
+            del request
+            self.executions += 1
+            return PaymentExecutionResult(
+                status="settled",
+                provider_ref="ref_1",
+                settled_amount_micros=10_000_000,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    spy = _SpyConnector()
+    policy = SpendPolicy(
+        agent_id="dry-run-agent",
+        limits=PolicyLimits(
+            per_transaction_auto="20.00",
+            daily_hard_cap="50.00",
+            require_human_above="20.00",
+        ),
+        rules=PolicyRules(allowed_domains=["api.example.com"]),
+    )
+    app = create_app(policy=policy, connectors=[spy], admin_secret="sec-admin-secret")
+    service = app.state.service
+
+    # 1. Dry-run approved -> would_execute=True, no ledger mutation, no connector call
+    ok_sim = await service.pay(
+        "dry-run-agent",
+        rail="mock-rail",
+        amount="15.00",
+        currency="USD",
+        recipient="Example API",
+        domain="api.example.com",
+        idempotency_key="dry-1",
+        dry_run=True,
+    )
+    assert ok_sim["dry_run"] is True
+    assert ok_sim["decision"] == "approved"
+    assert ok_sim["would_execute"] is True
+    assert ok_sim["daily_committed_micros"] == 0
+    assert spy.executions == 0
+    assert service.get_budget("dry-run-agent")["total_committed_micros"] == 0
+
+    # 2. Dry-run blocked domain -> denied, no exception, no connector call
+    denied_sim = await service.pay(
+        "dry-run-agent",
+        rail="mock-rail",
+        amount="10.00",
+        currency="USD",
+        recipient="Evil Corp",
+        domain="evil.example.net",
+        idempotency_key="dry-2",
+        dry_run=True,
+    )
+    assert denied_sim["dry_run"] is True
+    assert denied_sim["decision"] == "denied"
+    assert denied_sim["would_execute"] is False
+    assert spy.executions == 0

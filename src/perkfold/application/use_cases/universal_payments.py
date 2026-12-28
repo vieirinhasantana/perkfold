@@ -476,6 +476,52 @@ class UniversalPaymentUseCase:
         )
         return response
 
+    def _simulate_dry_run(
+        self,
+        agent_id: str,
+        *,
+        norm_rail: str,
+        amount: Decimal | int | str,
+        norm_currency: str,
+        recipient: str,
+        domain: str,
+        category: str,
+        trust_attestation: str | None,
+    ) -> dict[str, Any]:
+        clean_recipient = recipient.strip()
+        if not clean_recipient:
+            raise ValueError("Payment recipient must be non-empty")
+        amount_micros = to_micros(amount)
+        if amount_micros <= 0:
+            raise ValueError("Payment amount must be positive")
+        expire_stale_holds(self._store, self._ledger)
+        policy = self._budget.get_policy(agent_id)
+        check = PolicyEngine.evaluate(
+            policy,
+            self._ledger,
+            amount_micros=amount_micros,
+            currency=norm_currency,
+            domain=domain,
+            category=category,
+            trust_attestation=trust_attestation,
+            trust_public_key=self._budget.trust_public_key,
+            now=datetime.now(UTC),
+        )
+        return {
+            "dry_run": True,
+            "rail": norm_rail,
+            "agent_id": agent_id,
+            "amount_micros": amount_micros,
+            "currency": norm_currency,
+            "recipient": clean_recipient,
+            "domain": domain,
+            "decision": check.decision.value,
+            "would_execute": check.decision == PolicyDecision.APPROVED,
+            "reason": check.reason,
+            "daily_committed_micros": check.committed_micros,
+            "remaining_daily_micros": check.remaining_daily_micros,
+        }
+
     async def pay(
         self,
         agent_id: str,
@@ -496,9 +542,22 @@ class UniversalPaymentUseCase:
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Authorize via PolicyEngine/AP2 and settle through any registered PaymentConnector."""
         connector, norm_rail, norm_currency = self._require_connector(rail, currency)
+        if dry_run:
+            return await asyncio.to_thread(
+                self._simulate_dry_run,
+                agent_id,
+                norm_rail=norm_rail,
+                amount=amount,
+                norm_currency=norm_currency,
+                recipient=recipient,
+                domain=domain,
+                category=category,
+                trust_attestation=trust_attestation,
+            )
         mode = str((params or {}).get("mode") or "").strip().lower()
         async with self._flight_locks.hold(f"{agent_id}:{idempotency_key}"):
             ctx, cached, payload_hash = await asyncio.to_thread(

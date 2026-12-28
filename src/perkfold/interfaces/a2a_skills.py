@@ -129,6 +129,7 @@ def _register_universal_skills(a2a: A2AServer, service: PerkfoldService) -> None
             trust_attestation=envelope.trust_attestation,
             approval_id=envelope.input.get("approval_id"),
             ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
+            dry_run=bool(envelope.input.get("dry_run", False)),
         )
 
 

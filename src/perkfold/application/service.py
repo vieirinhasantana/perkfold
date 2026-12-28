@@ -336,6 +336,11 @@ class PerkfoldService:
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
+        tool_name: str = "",
+        merchant_class: str = "",
+        environment: str = "",
+        agent_group: str = "",
+        final_sale: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Execute a policy-checked payment on any registered connector rail."""
@@ -357,6 +362,11 @@ class PerkfoldService:
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
+            tool_name=tool_name,
+            merchant_class=merchant_class,
+            environment=environment,
+            agent_group=agent_group,
+            final_sale=final_sale,
             dry_run=dry_run,
         )
 

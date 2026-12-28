@@ -129,6 +129,11 @@ def _register_universal_skills(a2a: A2AServer, service: PerkfoldService) -> None
             trust_attestation=envelope.trust_attestation,
             approval_id=envelope.input.get("approval_id"),
             ap2_mandate_jwt=envelope.input.get("ap2_mandate_jwt"),
+            tool_name=str(envelope.input.get("tool_name", "")),
+            merchant_class=str(envelope.input.get("merchant_class", "")),
+            environment=str(envelope.input.get("environment", "")),
+            agent_group=str(envelope.input.get("agent_group", "")),
+            final_sale=bool(envelope.input.get("final_sale", False)),
             dry_run=bool(envelope.input.get("dry_run", False)),
         )
 

@@ -210,6 +210,11 @@ def _register_payment_rail_routes(
                 trust_attestation=body.trust_attestation,
                 approval_id=body.approval_id,
                 ap2_mandate_jwt=body.ap2_mandate_jwt,
+                tool_name=body.tool_name,
+                merchant_class=body.merchant_class,
+                environment=body.environment,
+                agent_group=body.agent_group,
+                final_sale=body.final_sale,
                 dry_run=body.dry_run,
             )
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -75,6 +76,8 @@ class UniversalPaymentUseCase:
         self._registry = registry
         self._revocation_store = revocation_store
         self._flight_locks = KeyedAsyncLock()
+        self._retry_counts: dict[tuple[str, str], int] = {}
+        self._retry_lock = threading.Lock()
 
     def list_rails(self) -> list[dict[str, Any]]:
         """List all registered payment rails/connectors."""
@@ -243,6 +246,11 @@ class UniversalPaymentUseCase:
         allow_repeat: bool,
         request_nonce: str | None,
         trust_attestation: str | None,
+        tool_name: str = "",
+        merchant_class: str = "",
+        environment: str = "",
+        agent_group: str = "",
+        final_sale: bool = False,
     ) -> _UniversalReservationContext:
         now_dt = datetime.now(UTC)
         check = PolicyEngine.evaluate(
@@ -252,6 +260,11 @@ class UniversalPaymentUseCase:
             currency=currency,
             domain=domain,
             category=category,
+            tool_name=tool_name,
+            merchant_class=merchant_class,
+            environment=environment,
+            agent_group=agent_group,
+            final_sale=final_sale,
             trust_attestation=trust_attestation,
             trust_public_key=self._budget.trust_public_key,
             now=now_dt,
@@ -310,6 +323,11 @@ class UniversalPaymentUseCase:
         trust_attestation: str | None,
         approval_id: str | None,
         ap2_mandate_jwt: str | None,
+        tool_name: str = "",
+        merchant_class: str = "",
+        environment: str = "",
+        agent_group: str = "",
+        final_sale: bool = False,
     ) -> tuple[_UniversalReservationContext | None, dict[str, Any] | None, str]:
         clean_recipient = recipient.strip()
         if not clean_recipient:
@@ -377,6 +395,11 @@ class UniversalPaymentUseCase:
                 allow_repeat=allow_repeat,
                 request_nonce=request_nonce,
                 trust_attestation=trust_attestation,
+                tool_name=tool_name,
+                merchant_class=merchant_class,
+                environment=environment,
+                agent_group=agent_group,
+                final_sale=final_sale,
             )
         return ctx, None, payload_hash
 
@@ -487,6 +510,11 @@ class UniversalPaymentUseCase:
         domain: str,
         category: str,
         trust_attestation: str | None,
+        tool_name: str = "",
+        merchant_class: str = "",
+        environment: str = "",
+        agent_group: str = "",
+        final_sale: bool = False,
     ) -> dict[str, Any]:
         clean_recipient = recipient.strip()
         if not clean_recipient:
@@ -503,6 +531,11 @@ class UniversalPaymentUseCase:
             currency=norm_currency,
             domain=domain,
             category=category,
+            tool_name=tool_name,
+            merchant_class=merchant_class,
+            environment=environment,
+            agent_group=agent_group,
+            final_sale=final_sale,
             trust_attestation=trust_attestation,
             trust_public_key=self._budget.trust_public_key,
             now=datetime.now(UTC),
@@ -521,6 +554,51 @@ class UniversalPaymentUseCase:
             "daily_committed_micros": check.committed_micros,
             "remaining_daily_micros": check.remaining_daily_micros,
         }
+
+    def _consume_daily_retry_quota(self, route_key: str, max_per_day: int) -> bool:
+        day_key = datetime.now(UTC).strftime("%Y-%m-%d")
+        with self._retry_lock:
+            used = self._retry_counts.get((day_key, route_key), 0)
+            if used >= max_per_day:
+                return False
+            self._retry_counts[(day_key, route_key)] = used + 1
+            return True
+
+    @staticmethod
+    def _is_transient_error(exc: BaseException) -> bool:
+        return isinstance(exc, (TimeoutError, ConnectionError, OSError)) or (
+            type(exc).__module__.startswith("httpx")
+        )
+
+    async def _execute_with_retry(
+        self,
+        connector: PaymentConnector,
+        req: PaymentRequest,
+        *,
+        policy: SpendPolicy,
+        norm_rail: str,
+        domain: str,
+    ) -> PaymentExecutionResult:
+        retry_cfg = policy.retry_policy
+        route_key = f"{norm_rail}:{domain.strip().lower()}"
+        for attempt in range(retry_cfg.max_attempts):
+            try:
+                return await connector.execute(req)
+            except Exception as exc:
+                if not self._is_transient_error(exc):
+                    raise
+                is_last = attempt + 1 >= retry_cfg.max_attempts
+                if is_last or not self._consume_daily_retry_quota(
+                    route_key, retry_cfg.max_retries_per_day_per_route
+                ):
+                    raise
+                delay_ms = min(
+                    retry_cfg.max_delay_ms,
+                    retry_cfg.base_delay_ms * (2**attempt),
+                )
+                if delay_ms > 0:
+                    await asyncio.sleep(delay_ms / 1000.0)
+        raise RuntimeError("Unreachable retry state")
 
     async def pay(
         self,
@@ -542,6 +620,11 @@ class UniversalPaymentUseCase:
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
+        tool_name: str = "",
+        merchant_class: str = "",
+        environment: str = "",
+        agent_group: str = "",
+        final_sale: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Authorize via PolicyEngine/AP2 and settle through any registered PaymentConnector."""
@@ -557,6 +640,11 @@ class UniversalPaymentUseCase:
                 domain=domain,
                 category=category,
                 trust_attestation=trust_attestation,
+                tool_name=tool_name,
+                merchant_class=merchant_class,
+                environment=environment,
+                agent_group=agent_group,
+                final_sale=final_sale,
             )
         mode = str((params or {}).get("mode") or "").strip().lower()
         async with self._flight_locks.hold(f"{agent_id}:{idempotency_key}"):
@@ -578,6 +666,11 @@ class UniversalPaymentUseCase:
                 trust_attestation=trust_attestation,
                 approval_id=approval_id,
                 ap2_mandate_jwt=ap2_mandate_jwt,
+                tool_name=tool_name,
+                merchant_class=merchant_class,
+                environment=environment,
+                agent_group=agent_group,
+                final_sale=final_sale,
             )
             if cached is not None:
                 return cached
@@ -604,8 +697,15 @@ class UniversalPaymentUseCase:
                 reservation_id=ctx.reservation_id,
                 params=dict(params or {}),
             )
+            policy = await asyncio.to_thread(self._budget.get_policy, agent_id)
             try:
-                result = await connector.execute(req)
+                result = await self._execute_with_retry(
+                    connector,
+                    req,
+                    policy=policy,
+                    norm_rail=norm_rail,
+                    domain=domain,
+                )
             except Exception:
                 if ctx.release_on_error:
                     await asyncio.to_thread(self._ledger.release, ctx.reservation_id)
@@ -752,6 +852,54 @@ class UniversalPaymentUseCase:
             "refunded_micros": credited,
         }
 
+    def _reconcile_charge_dispute(
+        self, event_type: str, obj: dict[str, Any]
+    ) -> dict[str, Any]:
+        metadata = self._as_dict(obj.get("metadata"))
+        reservation_id = metadata.get("perkfold_reservation_id")
+        if not isinstance(reservation_id, str) or not reservation_id:
+            return {"received": True, "reconciled": False, "event_type": event_type}
+
+        status = str(obj.get("status", "")).strip().lower()
+        if event_type == "charge.dispute.closed" and status == "won":
+            return {
+                "received": True,
+                "reconciled": True,
+                "event_type": event_type,
+                "action": "dispute_won",
+                "reservation_id": reservation_id,
+            }
+
+        raw_amount = obj.get("amount") or 0
+        currency = str(obj.get("currency", "usd")).upper()
+        dispute_micros = stripe_minor_to_micros(int(raw_amount), currency)
+        refund_fn = getattr(self._ledger, "refund_reservation", None)
+        if not callable(refund_fn) or dispute_micros <= 0:
+            return {"received": True, "reconciled": False, "event_type": event_type}
+
+        dispute_id = str(obj.get("id") or reservation_id)
+        credited = int(
+            refund_fn(
+                reservation_id,
+                amount_micros=dispute_micros,
+                idempotency_key=f"stripe:dispute:{dispute_id}:{event_type}",
+                protocol="rail:stripe:dispute",
+                metadata={
+                    "stripe_dispute_id": dispute_id,
+                    "stripe_event": event_type,
+                    "dispute_status": status,
+                },
+            )
+        )
+        return {
+            "received": True,
+            "reconciled": True,
+            "event_type": event_type,
+            "action": "dispute_recorded",
+            "reservation_id": reservation_id,
+            "dispute_micros": credited,
+        }
+
     def reconcile_stripe_webhook(self, event: dict[str, Any]) -> dict[str, Any]:
         """Reconcile verified Stripe webhook events against held ledger reservations."""
         event_type = str(event.get("type", ""))
@@ -768,4 +916,6 @@ class UniversalPaymentUseCase:
             return self._reconcile_issuing_transaction(event_type, obj)
         if event_type == "charge.refunded":
             return self._reconcile_charge_refunded(event_type, obj)
+        if event_type in {"charge.dispute.created", "charge.dispute.closed"}:
+            return self._reconcile_charge_dispute(event_type, obj)
         return {"received": True, "reconciled": False, "event_type": event_type}

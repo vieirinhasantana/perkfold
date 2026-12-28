@@ -61,6 +61,11 @@ def _register_universal_tools(
         trust_attestation: str | None = None,
         approval_id: str | None = None,
         ap2_mandate_jwt: str | None = None,
+        tool_name: str = "perkfold_pay",
+        merchant_class: str = "",
+        environment: str = "",
+        agent_group: str = "",
+        final_sale: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Authorize via PolicyEngine/AP2 and pay on any configured connector rail."""
@@ -82,6 +87,11 @@ def _register_universal_tools(
             trust_attestation=trust_attestation,
             approval_id=approval_id,
             ap2_mandate_jwt=ap2_mandate_jwt,
+            tool_name=tool_name,
+            merchant_class=merchant_class,
+            environment=environment,
+            agent_group=agent_group,
+            final_sale=final_sale,
             dry_run=dry_run,
         )
 

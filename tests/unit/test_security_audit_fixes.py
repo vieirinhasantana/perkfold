@@ -600,3 +600,175 @@ async def test_stripe_charge_refunded_webhook_restores_daily_budget_idempotently
     assert replay["reconciled"] is True
     assert replay["refunded_micros"] == 15_000_000
     assert service.get_budget("refund-agent")["total_committed_micros"] == 5_000_000
+
+
+async def test_tool_limits_isolation_retry_and_final_sale() -> None:
+    from perkfold.domain.entities import RetryPolicyConfig, ToolLimitRule
+    from perkfold.domain.ports import PaymentExecutionResult, PaymentRailInfo, PaymentRequest
+
+    class _FlakyStripeStub:
+        def __init__(self, fail_times: int) -> None:
+            self.info = PaymentRailInfo(
+                name="stripe",
+                description="Flaky stub stripe rail",
+                supported_currencies=("USD",),
+                kind="stripe",
+            )
+            self.fail_times = fail_times
+            self.calls = 0
+
+        async def execute(self, request: PaymentRequest) -> PaymentExecutionResult:
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise TimeoutError("transient upstream timeout")
+            return PaymentExecutionResult(
+                rail="stripe",
+                status="settled",
+                provider_ref="pi_retry_ok",
+                settle_immediately=True,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    policy = SpendPolicy(
+        agent_id="isolated-agent",
+        agent_group="treasury",
+        environment="prod",
+        currency="USD",
+        limits=PolicyLimits(
+            per_transaction_auto="100.00",
+            require_human_above="100.00",
+            daily_hard_cap="500.00",
+        ),
+        rules=PolicyRules(
+            allowed_domains=["api.example.com"],
+            blocked_merchant_classes=["gambling"],
+            per_tool_limits={
+                "perkfold_pay": ToolLimitRule(
+                    max_amount="25.00",
+                    currencies=["USD"],
+                    allowed_merchant_classes=["saas", "cloud_api"],
+                )
+            },
+            final_sale_policy="require_human",
+        ),
+        retry_policy=RetryPolicyConfig(
+            max_attempts=3,
+            base_delay_ms=1,
+            max_delay_ms=5,
+            max_retries_per_day_per_route=2,
+        ),
+    )
+    flaky = _FlakyStripeStub(fail_times=2)
+    app = create_app(policy=policy, connectors=[flaky], admin_secret="sec-admin-secret")
+    service = app.state.service
+
+    # 1. Cross-environment or cross-group call is denied
+    with pytest.raises(PermissionError, match="Environment isolation mismatch"):
+        await service.pay(
+            "isolated-agent",
+            rail="stripe",
+            amount="10.00",
+            currency="USD",
+            recipient="SaaS Vendor",
+            domain="api.example.com",
+            idempotency_key="iso-env-1",
+            environment="sandbox",
+        )
+
+    with pytest.raises(PermissionError, match="Agent group isolation mismatch"):
+        await service.pay(
+            "isolated-agent",
+            rail="stripe",
+            amount="10.00",
+            currency="USD",
+            recipient="SaaS Vendor",
+            domain="api.example.com",
+            idempotency_key="iso-grp-1",
+            agent_group="marketing",
+        )
+
+    # 2. Per-tool limit + merchant_class enforcement
+    with pytest.raises(PermissionError, match="exceeds per-tool limit"):
+        await service.pay(
+            "isolated-agent",
+            rail="stripe",
+            amount="30.00",
+            currency="USD",
+            recipient="SaaS Vendor",
+            domain="api.example.com",
+            idempotency_key="tool-limit-1",
+            tool_name="perkfold_pay",
+            merchant_class="saas",
+        )
+
+    # 3. Final-sale requires human approval
+    dry = await service.pay(
+        "isolated-agent",
+        rail="stripe",
+        amount="10.00",
+        currency="USD",
+        recipient="SaaS Vendor",
+        domain="api.example.com",
+        idempotency_key="final-sale-1",
+        tool_name="perkfold_pay",
+        merchant_class="saas",
+        final_sale=True,
+        dry_run=True,
+    )
+    assert dry["decision"] == "pending_human"
+    assert dry["would_execute"] is False
+
+    # 4. Centralized retry policy recovers from 2 transient timeouts
+    paid = await service.pay(
+        "isolated-agent",
+        rail="stripe",
+        amount="15.00",
+        currency="USD",
+        recipient="SaaS Vendor",
+        domain="api.example.com",
+        idempotency_key="retry-ok-1",
+        tool_name="perkfold_pay",
+        merchant_class="saas",
+        environment="prod",
+        agent_group="treasury",
+    )
+    assert paid["status"] == "settled"
+    assert flaky.calls == 3
+
+    # 5. Stripe dispute reconciliation (won vs created)
+    res_id = paid["reservation_id"]
+    won = service.reconcile_stripe_webhook(
+        {
+            "type": "charge.dispute.closed",
+            "data": {
+                "object": {
+                    "id": "dp_won_1",
+                    "status": "won",
+                    "amount": 1500,
+                    "currency": "usd",
+                    "metadata": {"perkfold_reservation_id": res_id},
+                }
+            },
+        }
+    )
+    assert won["action"] == "dispute_won"
+
+    disputed = service.reconcile_stripe_webhook(
+        {
+            "type": "charge.dispute.created",
+            "data": {
+                "object": {
+                    "id": "dp_lost_1",
+                    "status": "needs_response",
+                    "amount": 1000,
+                    "currency": "usd",
+                    "metadata": {"perkfold_reservation_id": res_id},
+                }
+            },
+        }
+    )
+    assert disputed["action"] == "dispute_recorded"
+    assert disputed["dispute_micros"] == 10_000_000
+    assert service.get_budget("isolated-agent")["total_committed_micros"] == 5_000_000

@@ -132,11 +132,40 @@ class OptionalTrustBadgeRule(BaseModel):
         return to_micros(self.boosted_auto_limit)
 
 
+class ToolLimitRule(BaseModel):
+    """Per-tool deterministic spend limit and allowed merchant classes."""
+
+    max_amount: Decimal = Decimal("50.00")
+    currencies: list[str] = Field(default_factory=lambda: ["USD"])
+    allowed_merchant_classes: list[str] = Field(default_factory=list)
+
+    @field_validator("max_amount", mode="before")
+    @classmethod
+    def _normalize_decimal(cls, v: Any) -> Decimal:
+        return _coerce_decimal(v)
+
+    def max_amount_micros(self) -> int:
+        return to_micros(self.max_amount)
+
+
+class RetryPolicyConfig(BaseModel):
+    """Centralized gateway retry policy (LLM never decides to retry)."""
+
+    max_attempts: int = Field(default=1, ge=1, le=5)
+    base_delay_ms: int = Field(default=200, ge=0, le=30000)
+    max_delay_ms: int = Field(default=5000, ge=0, le=60000)
+    max_retries_per_day_per_route: int = Field(default=20, ge=0)
+
+
 class PolicyRules(BaseModel):
-    """Domain allowlist, category blocklist, and optional trust badge boost."""
+    """Domain allowlist, category/merchant-class rules, tool limits, and trust badge."""
 
     allowed_domains: list[str] = Field(default_factory=list)
     blocked_categories: list[str] = Field(default_factory=list)
+    allowed_merchant_classes: list[str] = Field(default_factory=list)
+    blocked_merchant_classes: list[str] = Field(default_factory=list)
+    per_tool_limits: dict[str, ToolLimitRule] = Field(default_factory=dict)
+    final_sale_policy: str = Field(default="allow")
     optional_trust_badge: OptionalTrustBadgeRule = Field(default_factory=OptionalTrustBadgeRule)
 
 
@@ -145,9 +174,12 @@ class SpendPolicy(BaseModel):
 
     version: str = "1.0"
     agent_id: str = "default-agent"
+    agent_group: str = "default"
+    environment: str = "sandbox"
     currency: str = "USD"
     limits: PolicyLimits = Field(default_factory=PolicyLimits)
     rules: PolicyRules = Field(default_factory=PolicyRules)
+    retry_policy: RetryPolicyConfig = Field(default_factory=RetryPolicyConfig)
     reservation_ttl_seconds: int = Field(default=900, ge=1)
     duplicate_intent_window_seconds: int = Field(default=60, ge=0)
     credential_ttl_seconds: int = Field(default=300, ge=30, le=3600)
@@ -157,10 +189,12 @@ class SpendPolicy(BaseModel):
 def compute_policy_hash(policy: SpendPolicy) -> str:
     """Compute canonical SHA-256 hash of the active SpendPolicy configuration."""
     canonical_policy = {
+        "agent_group": policy.agent_group.strip(),
         "agent_id": policy.agent_id.strip(),
         "credential_ttl_seconds": policy.credential_ttl_seconds,
         "currency": policy.currency.strip().upper(),
         "duplicate_intent_window_seconds": policy.duplicate_intent_window_seconds,
+        "environment": policy.environment.strip().lower(),
         "kill_switch": policy.kill_switch,
         "limits": {
             "daily_hard_cap_micros": policy.limits.daily_hard_cap_micros(),
@@ -168,17 +202,40 @@ def compute_policy_hash(policy: SpendPolicy) -> str:
             "require_human_above_micros": policy.limits.require_human_above_micros(),
         },
         "reservation_ttl_seconds": policy.reservation_ttl_seconds,
+        "retry_policy": {
+            "base_delay_ms": policy.retry_policy.base_delay_ms,
+            "max_attempts": policy.retry_policy.max_attempts,
+            "max_delay_ms": policy.retry_policy.max_delay_ms,
+            "max_retries_per_day_per_route": policy.retry_policy.max_retries_per_day_per_route,
+        },
         "rules": {
             "allowed_domains": sorted(d.strip().lower() for d in policy.rules.allowed_domains),
+            "allowed_merchant_classes": sorted(
+                m.strip().lower() for m in policy.rules.allowed_merchant_classes
+            ),
             "blocked_categories": sorted(
                 c.strip().lower() for c in policy.rules.blocked_categories
             ),
+            "blocked_merchant_classes": sorted(
+                m.strip().lower() for m in policy.rules.blocked_merchant_classes
+            ),
+            "final_sale_policy": policy.rules.final_sale_policy.strip().lower(),
             "optional_trust_badge": {
                 "boosted_auto_limit_micros": (
                     policy.rules.optional_trust_badge.boosted_auto_limit_micros()
                 ),
                 "enabled": policy.rules.optional_trust_badge.enabled,
                 "min_level": policy.rules.optional_trust_badge.min_level.strip(),
+            },
+            "per_tool_limits": {
+                k: {
+                    "allowed_merchant_classes": sorted(
+                        m.strip().lower() for m in v.allowed_merchant_classes
+                    ),
+                    "currencies": sorted(c.strip().upper() for c in v.currencies),
+                    "max_amount_micros": v.max_amount_micros(),
+                }
+                for k, v in sorted(policy.rules.per_tool_limits.items())
             },
         },
         "version": policy.version.strip(),

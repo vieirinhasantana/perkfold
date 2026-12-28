@@ -718,6 +718,40 @@ class UniversalPaymentUseCase:
             "receipt_hash": receipt_hash,
         }
 
+    def _reconcile_charge_refunded(
+        self, event_type: str, obj: dict[str, Any]
+    ) -> dict[str, Any]:
+        metadata = self._as_dict(obj.get("metadata"))
+        reservation_id = metadata.get("perkfold_reservation_id")
+        if not isinstance(reservation_id, str) or not reservation_id:
+            return {"received": True, "reconciled": False, "event_type": event_type}
+
+        raw_refunded = obj.get("amount_refunded") or 0
+        currency = str(obj.get("currency", "usd")).upper()
+        refund_micros = stripe_minor_to_micros(int(raw_refunded), currency)
+        refund_fn = getattr(self._ledger, "refund_reservation", None)
+        if not callable(refund_fn) or refund_micros <= 0:
+            return {"received": True, "reconciled": False, "event_type": event_type}
+
+        charge_id = str(obj.get("id") or reservation_id)
+        credited = int(
+            refund_fn(
+                reservation_id,
+                amount_micros=refund_micros,
+                idempotency_key=f"stripe:refund:{charge_id}:{raw_refunded}",
+                protocol="rail:stripe:refund",
+                metadata={"stripe_charge_id": charge_id, "stripe_event": event_type},
+            )
+        )
+        return {
+            "received": True,
+            "reconciled": True,
+            "event_type": event_type,
+            "action": "refunded",
+            "reservation_id": reservation_id,
+            "refunded_micros": credited,
+        }
+
     def reconcile_stripe_webhook(self, event: dict[str, Any]) -> dict[str, Any]:
         """Reconcile verified Stripe webhook events against held ledger reservations."""
         event_type = str(event.get("type", ""))
@@ -732,4 +766,6 @@ class UniversalPaymentUseCase:
             return self._reconcile_payment_intent_release(event_type, obj)
         if event_type == "issuing_transaction.created":
             return self._reconcile_issuing_transaction(event_type, obj)
+        if event_type == "charge.refunded":
+            return self._reconcile_charge_refunded(event_type, obj)
         return {"received": True, "reconciled": False, "event_type": event_type}

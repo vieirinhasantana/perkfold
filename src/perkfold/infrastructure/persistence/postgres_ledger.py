@@ -978,6 +978,102 @@ class PostgresPerkfoldLedger:
                 self._rollback()
                 raise
 
+    def refund_reservation(
+        self,
+        reservation_id: str,
+        *,
+        amount_micros: int,
+        idempotency_key: str,
+        protocol: str = "rail:stripe:refund",
+        metadata: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Record an idempotent credit reversal against a settled reservation."""
+        if amount_micros <= 0:
+            return 0
+        now_dt = _utc_now(now)
+        now_iso = now_dt.isoformat()
+        with self._borrow_conn():
+            self._begin()
+            try:
+                res_row = pg_fetchone(
+                    self._conn,
+                    "SELECT * FROM reservations WHERE id = %s FOR UPDATE",
+                    (reservation_id,),
+                )
+                if res_row is None:
+                    raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
+                agent_id = str(res_row["agent_id"])
+                existing_tx = pg_fetchone(
+                    self._conn,
+                    "SELECT amount_micros FROM transactions "
+                    "WHERE agent_id = %s AND idempotency_key = %s",
+                    (agent_id, idempotency_key),
+                )
+                if existing_tx is not None:
+                    self._commit()
+                    return abs(int(existing_tx["amount_micros"]))
+
+                net_row = pg_fetchone(
+                    self._conn,
+                    "SELECT COALESCE(SUM(amount_micros), 0) AS net "
+                    "FROM transactions WHERE reservation_id = %s",
+                    (reservation_id,),
+                )
+                net_settled = int(net_row["net"]) if net_row is not None else 0
+                credit_micros = min(amount_micros, max(0, net_settled))
+                if credit_micros <= 0:
+                    self._commit()
+                    return 0
+
+                tx_id = f"tx_{uuid.uuid4().hex[:12]}"
+                payload_hash = _canonical_hash(
+                    {
+                        "reservation_id": reservation_id,
+                        "amount_micros": -credit_micros,
+                        "idempotency_key": idempotency_key,
+                        "protocol": protocol,
+                    }
+                )
+                pg_execute(
+                    self._conn,
+                    """
+                    INSERT INTO transactions (
+                        id, agent_id, reservation_id, mandate_id, mandate_hash, task_id,
+                        protocol, merchant, amount_micros, currency, idempotency_key,
+                        request_fingerprint, payload_hash, receipt_url, receipt_hash,
+                        metadata_json, created_day_utc, created_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    """,
+                    (
+                        tx_id,
+                        agent_id,
+                        reservation_id,
+                        None,
+                        res_row["mandate_hash"],
+                        res_row["task_id"],
+                        protocol,
+                        str(res_row["merchant"] or ""),
+                        -credit_micros,
+                        str(res_row["currency"]),
+                        idempotency_key,
+                        payload_hash,
+                        payload_hash,
+                        None,
+                        payload_hash,
+                        json.dumps(dict(metadata or {}), sort_keys=True),
+                        str(res_row["created_day_utc"]),
+                        now_iso,
+                    ),
+                )
+                self._commit()
+                return credit_micros
+            except Exception:
+                self._rollback()
+                raise
+
     def get_daily_spend(
         self,
         agent_id: str,

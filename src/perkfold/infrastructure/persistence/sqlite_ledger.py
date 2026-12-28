@@ -636,6 +636,84 @@ class PerkfoldSQLiteLedger(SQLiteLedger):
                 self._rollback()
                 raise
 
+    def refund_reservation(
+        self,
+        reservation_id: str,
+        *,
+        amount_micros: int,
+        idempotency_key: str,
+        protocol: str = "rail:stripe:refund",
+        metadata: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Record an idempotent credit reversal against a settled reservation."""
+        if amount_micros <= 0:
+            return 0
+        now_dt = _utc_now(now)
+        now_iso = _to_iso(now_dt)
+        with self._lock:
+            self._begin_immediate()
+            try:
+                res_row = self._conn.execute(
+                    "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
+                ).fetchone()
+                if res_row is None:
+                    raise ReservationNotFoundError(f"Reservation {reservation_id!r} not found")
+                agent_id = str(res_row["agent_id"])
+                existing_tx = self._conn.execute(
+                    "SELECT amount_micros FROM transactions "
+                    "WHERE agent_id = ? AND idempotency_key = ?",
+                    (agent_id, idempotency_key),
+                ).fetchone()
+                if existing_tx is not None:
+                    self._commit()
+                    return abs(int(existing_tx["amount_micros"]))
+
+                net_row = self._conn.execute(
+                    "SELECT COALESCE(SUM(amount_micros), 0) AS net "
+                    "FROM transactions WHERE reservation_id = ?",
+                    (reservation_id,),
+                ).fetchone()
+                net_settled = int(net_row["net"]) if net_row is not None else 0
+                credit_micros = min(amount_micros, max(0, net_settled))
+                if credit_micros <= 0:
+                    self._commit()
+                    return 0
+
+                tx_id = f"tx_{uuid.uuid4().hex[:12]}"
+                payload_hash = _canonical_hash(
+                    {
+                        "reservation_id": reservation_id,
+                        "amount_micros": -credit_micros,
+                        "idempotency_key": idempotency_key,
+                        "protocol": protocol,
+                    }
+                )
+                self._insert_tx_with_hash(
+                    tx_id=tx_id,
+                    agent_id=agent_id,
+                    reservation_id=reservation_id,
+                    mandate_id=None,
+                    mandate_hash=res_row["mandate_hash"],
+                    task_id=res_row["task_id"],
+                    protocol=protocol,
+                    merchant=str(res_row["merchant"] or ""),
+                    amount_micros=-credit_micros,
+                    currency=str(res_row["currency"]),
+                    idempotency_key=idempotency_key,
+                    payload_hash=payload_hash,
+                    receipt_url=None,
+                    receipt_hash=payload_hash,
+                    metadata=dict(metadata or {}),
+                    day_utc=str(res_row["created_day_utc"]),
+                    now_iso=now_iso,
+                )
+                self._commit()
+                return credit_micros
+            except Exception:
+                self._rollback()
+                raise
+
     def _replay_settled_row(
         self,
         row: Any,

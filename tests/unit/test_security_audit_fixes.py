@@ -529,3 +529,74 @@ async def test_universal_pay_dry_run_never_mutates_ledger_or_calls_connector() -
     assert denied_sim["decision"] == "denied"
     assert denied_sim["would_execute"] is False
     assert spy.executions == 0
+
+
+async def test_stripe_charge_refunded_webhook_restores_daily_budget_idempotently() -> None:
+    from perkfold.domain.ports import PaymentExecutionResult, PaymentRailInfo, PaymentRequest
+
+    class _SettlingStripeStub:
+        def __init__(self) -> None:
+            self.info = PaymentRailInfo(
+                name="stripe",
+                description="Stub stripe rail",
+                supported_currencies=("USD",),
+                kind="stripe",
+            )
+
+        async def execute(self, request: PaymentRequest) -> PaymentExecutionResult:
+            return PaymentExecutionResult(
+                rail="stripe",
+                status="settled",
+                provider_ref="pi_refund_1",
+                settle_immediately=True,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    policy = SpendPolicy(
+        agent_id="refund-agent",
+        limits=PolicyLimits(per_transaction_auto="25.00", daily_hard_cap="50.00"),
+        rules=PolicyRules(allowed_domains=["api.example.com"]),
+    )
+    app = create_app(
+        policy=policy,
+        connectors=[_SettlingStripeStub()],
+        admin_secret="sec-admin-secret",
+    )
+    service = app.state.service
+
+    paid = await service.pay(
+        "refund-agent",
+        rail="stripe",
+        amount="20.00",
+        currency="USD",
+        recipient="Example Vendor",
+        domain="api.example.com",
+        idempotency_key="pay-before-refund",
+    )
+    res_id = paid["reservation_id"]
+    assert service.get_budget("refund-agent")["total_committed_micros"] == 20_000_000
+
+    refund_event = {
+        "type": "charge.refunded",
+        "data": {
+            "object": {
+                "id": "ch_test_1",
+                "amount_refunded": 1500,
+                "currency": "usd",
+                "metadata": {"perkfold_reservation_id": res_id},
+            }
+        },
+    }
+    first = service.reconcile_stripe_webhook(refund_event)
+    assert first["reconciled"] is True
+    assert first["action"] == "refunded"
+    assert first["refunded_micros"] == 15_000_000
+    assert service.get_budget("refund-agent")["total_committed_micros"] == 5_000_000
+
+    # Replaying the exact same refund event must NOT double-credit
+    replay = service.reconcile_stripe_webhook(refund_event)
+    assert replay["reconciled"] is True
+    assert replay["refunded_micros"] == 15_000_000
+    assert service.get_budget("refund-agent")["total_committed_micros"] == 5_000_000
